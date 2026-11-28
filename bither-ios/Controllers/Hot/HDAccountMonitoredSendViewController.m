@@ -212,7 +212,10 @@
         [paths addObject:path];
         BTIn *btIn = tx.ins[i];
         if (path.isSegwit) {
-            BTBIP32Key *root = [[BTBIP32Key alloc] initWithMasterPubKey:[self.address getExternalPub:a.pathType]];
+            NSData *masterPub = a.pathType == INTERNAL_BIP49_PATH
+                    ? [self.address getInternalPub:a.pathType]
+                    : [self.address getExternalPub:a.pathType];
+            BTBIP32Key *root = [[BTBIP32Key alloc] initWithMasterPubKey:masterPub];
             BTBIP32Key *key = [root deriveSoftened:a.index];
             [array addObject:[NSString hexWithData:[tx getSegwitUnsignedInHashesForRedeemScript:key.getRedeemScript btIn:btIn]]];
             if (!tx.isSegwitAddress) {
@@ -352,7 +355,10 @@
                     for (int i = 0; i < signingAddresses.count; i++) {
                         BTHDAccountAddress *a = signingAddresses[i];
                         if (a.isSegwit) {
-                            BTBIP32Key *root = [[BTBIP32Key alloc] initWithMasterPubKey:[self.address getExternalPub:a.pathType]];
+                            NSData *masterPub = a.pathType == INTERNAL_BIP49_PATH
+                                    ? [self.address getInternalPub:a.pathType]
+                                    : [self.address getExternalPub:a.pathType];
+                            BTBIP32Key *root = [[BTBIP32Key alloc] initWithMasterPubKey:masterPub];
                             BTBIP32Key *key = [root deriveSoftened:a.index];
                             [signatures addObject:[BTHDAccountUtil getRedeemScript:key.pubKey]];
                             [witnesses addObject:sigs[i]];
