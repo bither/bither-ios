@@ -43,6 +43,14 @@ static PeerUtil *peerUtil;
 }
 
 
+- (void)clearPeerAndRestart {
+    BTPeerManager *manager = [BTPeerManager instance];
+    [manager clearPeers];
+    BlockUtil *blocks = [BlockUtil instance];
+    if (blocks.syncSpvFinish) [manager start];
+    else [blocks syncSpvBlockAfterPeerReset:YES];
+}
+
 - (void)startPeer {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
         if ([[BTSettings instance] getAppMode] != COLD) {
@@ -93,7 +101,7 @@ static PeerUtil *peerUtil;
 }
 
 - (void)connectPeer {
-    BOOL downloadSpvFinish = [[UserDefaultsUtil instance] getDownloadSpvFinish] && [[BTPeerManager instance] doneSyncFromSPV];
+    BOOL downloadSpvFinish = [[BlockUtil instance] syncSpvFinish] && [[BTPeerManager instance] doneSyncFromSPV];
     BOOL walletIsSyncComplete = [[BTAddressManager instance] allSyncComplete];
     BOOL networkIsAvailable = ![[UserDefaultsUtil instance] getSyncBlockOnlyWifi] || [NetworkUtil isEnableWIFI];
     // BOOL netWorkState=[NetworkUtil isEnableWIFI]||![[UserDefaultsUtil instance] getSyncBlockOnlyWifi];

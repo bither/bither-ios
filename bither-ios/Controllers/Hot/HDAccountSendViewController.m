@@ -194,9 +194,9 @@
     }
     [dp changeToMessage:NSLocalizedString(@"Please wait…", nil)];
     [dp showInWindow:self.view.window completion:^{
-        [[PushTxThirdParty instance] pushTx:tx];
         [[BTPeerManager instance] publishTransaction:tx completion:^(NSError *error) {
             if (!error) {
+                [[PushTxThirdParty instance] pushTx:tx];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [dp dismissWithCompletion:^{
                         [self.navigationController popViewControllerAnimated:YES];

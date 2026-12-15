@@ -22,6 +22,9 @@
 #import "BitherSetting.h"
 #import "BitherApi.h"
 #import "BTPeerManager.h"
+#import "BTBlockProvider.h"
+#import "NetworkUtil.h"
+#import "PeerUtil.h"
 
 
 #define VER  @"ver"
@@ -35,7 +38,7 @@
 @interface BlockUtil ()
 
 @property(nonatomic, strong) BTBlockChain *blockChain;
-@property(nonatomic, assign) BOOL isDowloadingSpv;
+@property(nonatomic, strong) NSObject *spvRequest;
 
 @end
 
@@ -106,88 +109,93 @@ static BlockUtil *blockUtil;
 
 
 - (void)syncSpvBlock {
-    [self dowloadSpvBlock:^{
-        if ([[BTPeerManager instance] doneSyncFromSPV]) {
-            if ([self.delegate respondsToSelector:@selector(success)]) {
-                [self.delegate success];
-            }
+    [self syncSpvBlockAfterPeerReset:NO];
+}
+
+- (void)syncSpvBlockAfterPeerReset:(BOOL)reset {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self syncSpvBlockAfterPeerReset:reset]; });
+        return;
+    }
+    if (self.syncSpvFinish) {
+        if ([self.delegate respondsToSelector:@selector(success)]) [self.delegate success];
+        return;
+    }
+#if BITCOIN_TESTNET
+    reset = NO; // The testnet seed request uses HTTP and is independent of peer selection.
+#endif
+    if (self.spvRequest && !reset) return;
+    NSObject *request = [NSObject new];
+    self.spvRequest = request;
+#if BITCOIN_TESTNET
+    [[BitherApi instance] getSpvBlock:^(NSDictionary *dict) {
+        [self finishDownloadingBlock:[BlockUtil formatBlcok:dict]];
+    } andErrorCallBack:^(NSError *error) {
+        [[BitherApi instance] getSpvBlockByBtcCom:^(NSDictionary *dict) {
+            [self finishDownloadingBlock:[BlockUtil formatBtcComBlock:dict]];
+        } andErrorCallBack:^(NSError *error) {
+            [[BitherApi instance] getSpvBlockByBlockChain:^(NSDictionary *dict) {
+                [self finishDownloadingBlock:[BlockUtil formatBlcokChainBlock:dict]];
+            } andErrorCallBack:^(NSError *error) {
+                [self finishDownloadingBlock:nil];
+            }];
+        }];
+    }];
+#else
+    // Let the mode-selection screen finish installing its delegate before reporting the result.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (request != self.spvRequest) return;
+        BTBlock *tip = self.blockChain.lastBlock;
+        if (tip && tip.blockNo != BTC_HEADER_CHECKPOINT_HEIGHT) {
+            [self restoreFromTip:tip];
         } else {
-            if ([self.delegate respondsToSelector:@selector(success)]) {
-                [self.delegate success];
-            }
+            [self finishDownloadingBlock:[BTBlock mainnetCheckpoint]];
         }
+    });
+#endif
+}
+
+- (void)restoreFromTip:(BTBlock *)tip {
+    if ([BTSettings instance].getAppMode != HOT ||
+        ([[UserDefaultsUtil instance] getSyncBlockOnlyWifi] && ![NetworkUtil isEnableWIFI])) {
+        [self finishSPVInitialization:NO];
+        return;
+    }
+    uint32_t height = tip.blockNo;
+    NSData *hash = tip.blockHash;
+    NSObject *request = self.spvRequest;
+    [[BTPeerManager instance] verifyRestoredTip:tip completion:^(BOOL verified) {
+        if (request != self.spvRequest) return;
+        if ([BTSettings instance].getAppMode != HOT) {
+            self.spvRequest = nil;
+            return;
+        }
+        BTBlock *stored = verified ? [[BTBlockProvider instance] getLastBlock] : nil;
+        BTBlock *current = self.blockChain.lastBlock;
+        BOOL ready = stored.isMain && stored.blockNo == height && current.blockNo == height &&
+                [current.blockHash isEqual:hash] && [stored.blockHash isEqual:hash] &&
+                [stored.toDataWithHash.SHA256_2 isEqual:hash];
+        [self finishSPVInitialization:ready];
     }];
 }
 
-- (void)dowloadSpvBlock:(VoidBlock)callback {
-    if ([[UserDefaultsUtil instance] getDownloadSpvFinish]) {
-        if (callback) {
-            callback();
-        }
-    } else {
-        if (_isDowloadingSpv) {
-            return;
-        }
-        self.isDowloadingSpv = YES;
-        [[BitherApi instance] getSpvBlock:^(NSDictionary *dict) {
-            self.isDowloadingSpv = NO;
-            BTBlock *block = [BlockUtil formatBlcok:dict];
-            if (block.blockNo % 2016 != 0) {
-                if ([self.delegate respondsToSelector:@selector(error)]) {
-                    [self.delegate error];
-                }
-            } else {
-                [[UserDefaultsUtil instance] setDownloadSpvFinish:true];
-                [self.blockChain addSPVBlock:block];
-                if (callback) {
-                    callback();
-                }
-            }
-        } andErrorCallBack:^(NSError *error) {
-            [[BitherApi instance] getSpvBlockByBtcCom:^(NSDictionary *dict) {
-                self.isDowloadingSpv = NO;
-                BTBlock *block = [BlockUtil formatBtcComBlock:dict];
-                if (block.blockNo % 2016 != 0) {
-                    if ([self.delegate respondsToSelector:@selector(error)]) {
-                        [self.delegate error];
-                    }
-                } else {
-                    [[UserDefaultsUtil instance] setDownloadSpvFinish:true];
-                    [self.blockChain addSPVBlock:block];
-                    if (callback) {
-                        callback();
-                    }
-                }
-            } andErrorCallBack:^(NSError *error) {
-                [[BitherApi instance] getSpvBlockByBlockChain:^(NSDictionary *dict) {
-                    self.isDowloadingSpv = NO;
-                    BTBlock *block = [BlockUtil formatBlcokChainBlock:dict];
-                    if (block.blockNo % 2016 != 0) {
-                        if ([self.delegate respondsToSelector:@selector(error)]) {
-                            [self.delegate error];
-                        }
-                    } else {
-                        [[UserDefaultsUtil instance] setDownloadSpvFinish:true];
-                        [self.blockChain addSPVBlock:block];
-                        if (callback) {
-                            callback();
-                        }
-                    }
-                } andErrorCallBack:^(NSError *error) {
-                    self.isDowloadingSpv = NO;
-                    if ([self.delegate respondsToSelector:@selector(error)]) {
-                        [self.delegate error];
-                    }
-                }];
-            }];
-        }];
-    }
+- (void)finishDownloadingBlock:(BTBlock *)block {
+    [self finishSPVInitialization:[self.blockChain addSPVBlock:block]];
+}
 
+- (void)finishSPVInitialization:(BOOL)saved {
+    [[UserDefaultsUtil instance] setDownloadSpvFinish:saved];
+    self.spvRequest = nil;
+    if (saved) {
+        if ([self.delegate respondsToSelector:@selector(success)]) [self.delegate success];
+        else if ([BTSettings instance].getAppMode == HOT) [[PeerUtil instance] startPeer];
+    } else if ([self.delegate respondsToSelector:@selector(error)]) {
+        [self.delegate error];
+    }
 }
 
 - (BOOL)syncSpvFinish {
-    return [[UserDefaultsUtil instance] getDownloadSpvFinish];
+    return [[UserDefaultsUtil instance] getDownloadSpvFinish] && self.blockChain.lastBlock != nil;
 }
-
 
 @end

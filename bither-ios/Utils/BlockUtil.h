@@ -41,6 +41,7 @@
 + (BTBlock *)formatBlcokChainBlock:(NSDictionary *)dict;
 
 - (void)syncSpvBlock;
+- (void)syncSpvBlockAfterPeerReset:(BOOL)reset;
 
 - (BOOL)syncSpvFinish;
 

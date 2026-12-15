@@ -23,6 +23,7 @@
 + (PeerUtil *)instance;
 
 - (void)startPeer;
+- (void)clearPeerAndRestart;
 
 - (void)stopPeer;
 

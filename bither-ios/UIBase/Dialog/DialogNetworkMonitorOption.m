@@ -17,7 +17,7 @@
 //  limitations under the License.
 
 #import "DialogNetworkMonitorOption.h"
-#import "BTPeerManager.h"
+#import "PeerUtil.h"
 #import "NSString+Size.h"
 
 #define kButtonHeight (44)
@@ -59,7 +59,7 @@
 - (void)clearPeerPressed:(id)sender {
     [self dismissWithCompletion:^{
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-            [[BTPeerManager instance] clearPeerAndRestart];
+            [[PeerUtil instance] clearPeerAndRestart];
         });
     }];
 }

@@ -247,14 +247,15 @@
 - (void)finalSend {
     [dp changeToMessage:NSLocalizedString(@"Please wait…", nil) completion:^{
         [self->dp showInWindow:self.view.window completion:^{
-            [[PushTxThirdParty instance] pushTx:self.tx];
-            [[BTPeerManager instance] publishTransaction:self.tx completion:^(NSError *error) {
+            BTTx *tx = self.tx;
+            [[BTPeerManager instance] publishTransaction:tx completion:^(NSError *error) {
                 if (!error) {
+                    [[PushTxThirdParty instance] pushTx:tx];
                     dispatch_async(dispatch_get_main_queue(), ^{
                         [self->dp dismissWithCompletion:^{
                             [self.navigationController popViewControllerAnimated:YES];
                             if (self.sendDelegate && [self.sendDelegate respondsToSelector:@selector(sendSuccessed:)]) {
-                                [self.sendDelegate sendSuccessed:self.tx];
+                                [self.sendDelegate sendSuccessed:tx];
                             }
                         }];
                     });

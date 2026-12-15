@@ -10,6 +10,7 @@
 #import "UserDefaultsUtil.h"
 #import "DialogNetworkCustomPeerOption.h"
 #import "BTPeerManager.h"
+#import "PeerUtil.h"
 #import "UIViewController+PiShowBanner.h"
 #import "DialogAlert.h"
 
@@ -92,7 +93,7 @@
     
     __weak __block UIViewController *vc = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        [[BTPeerManager instance] clearPeerAndRestart];
+        [[PeerUtil instance] clearPeerAndRestart];
         dispatch_async(dispatch_get_main_queue(), ^{
             DialogAlert *dialogAlert = [[DialogAlert alloc] initWithConfirmMessage:NSLocalizedString(@"network_custom_peer_success", nil) confirm:^{
                 [vc.navigationController popViewControllerAnimated:true];
@@ -152,7 +153,7 @@
     [UserDefaultsUtil.instance removeNetworkCustomPeer];
     [BTPeerManager.instance setCustomPeerDnsOrIp:NULL port:BITCOIN_STANDARD_PORT];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        [[BTPeerManager instance] clearPeerAndRestart];
+        [[PeerUtil instance] clearPeerAndRestart];
     });
     [self showCurrentCustomPeer:false];
 }

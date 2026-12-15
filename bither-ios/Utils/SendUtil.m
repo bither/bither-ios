@@ -19,17 +19,12 @@
     if (isNoNetwork) {
         return NSLocalizedString(@"tip_network_error", nil);
     }
-    BTPeerManager *peerManager = [BTPeerManager instance];
-    if (peerManager.connectedPeers.count == 0) {
-        return NSLocalizedString(@"tip_no_peers_connected", nil);
+    NSNumber *remaining = [BTPeerManager instance].blocksRemainingForSend;
+    if (!remaining) return NSLocalizedString(@"tip_no_peers_connected", nil);
+    if (remaining.unsignedIntValue > 0) {
+        return [NSString stringWithFormat:NSLocalizedString(@"tip_sync_block_height", nil), remaining];
     }
-    for (BTPeer *peer in [NSSet setWithSet:peerManager.connectedPeers]) {
-        if (peerManager.lastBlockHeight < peer.displayLastBlock) {
-            return [NSString stringWithFormat:NSLocalizedString(@"tip_sync_block_height", nil), @(peer.displayLastBlock - peerManager.lastBlockHeight)];
-        }
-        break;
-    }
-    return NULL;
+    return nil;
 }
 
 + (void)sendWithMinerFeeMode:(MinerFeeMode)minerFeeMode minerFeeBase:(uint64_t)minerFeeBase sendBlock:(UInt64ResponseBlock)sendBlock cancelBlock:(VoidBlock)cancelBlock {
