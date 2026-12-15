@@ -182,6 +182,9 @@
 /* No comment provided by engineer. */
 "Scan %@\nPage %d, Total %d" = "掃描%1$@\n第%2$d頁, 共%3$d頁";
 
+"scan_qr_invalid_page" = "二維碼格式或總頁數不符。\n請掃描同一組的第 %d 頁。";
+"scan_qr_wrong_page" = "目前掃描的是第 %2$d 頁。\n請先掃描第 %1$d 頁。";
+
 /* No comment provided by engineer. */
 "Scan Bitcoin Address" = "掃描比特幣地址";
 

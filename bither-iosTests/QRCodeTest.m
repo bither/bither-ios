@@ -18,13 +18,66 @@
 
 #import <XCTest/XCTest.h>
 #import "QRCodeTransportPage.h"
+#import "QRCodeTxTransport.h"
+#import "ScanQrCodeTransportViewController.h"
 #import "StringUtil.h"
 
-@interface QRCodeTest : XCTestCase
+@interface QRCodeTest : XCTestCase <ScanQrCodeDelegate>
+@property (nonatomic, copy) NSString *scanResult;
 
 @end
 
 @implementation QRCodeTest
+
+- (void)testPageBoundaries {
+    for (NSString *text in @[@"", @"1", @"1/0", @"1:0", @"0/0/", @"1:1:", @"-1/0/A",
+                             @"1/-1/A", @"0/1/A", @"2147483647/0/A", @"1/4294967296/A"]) {
+        XCTAssertNil([QRCodeTransportPage formatQrCodeString:text], @"%@", text);
+    }
+    XCTAssertEqualObjects([QRCodeTransportPage formatQrCodeString:@"0:0:A"].content, @"A");
+    XCTAssertEqualObjects([QRCodeTransportPage formatQrCodeString:@"1/0//"].content, @"/");
+}
+
+- (void)testMonitorPublicKeys {
+    NSString *key = @"0279BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798";
+    NSString *numeric = @"020000000000000000000000000000000000000000000000000000000000000001";
+    NSString *bad = [key stringByAppendingString:[@"G" stringByPaddingToLength:64 withString:@"0" startingAtIndex:0]];
+    NSString *validList = [NSString stringWithFormat:@"+%@/%@", key, key.lowercaseString];
+    NSString *invalidList = [NSString stringWithFormat:@"%@:%@", key, bad];
+    XCTAssertEqualObjects([QRCodeTransportPage formatQrCodeString:numeric].content, numeric);
+    XCTAssertTrue([QRCodeTransportPage isValidMonitorQRCode:validList]);
+    XCTAssertFalse([QRCodeTransportPage isValidMonitorQRCode:bad]);
+    XCTAssertFalse([QRCodeTransportPage isValidMonitorQRCode:invalidList]);
+    XCTAssertFalse([QRCodeTransportPage isValidMonitorQRCode:[key stringByAppendingString:@"+"]]);
+    XCTAssertNil([QRCodeTxTransport formatQRCodeTransport:key]);
+    XCTAssertNil([QRCodeTxTransport formatQRCodeTransport:[@"+" stringByAppendingString:key]]);
+}
+
+- (void)testTruncatedSigningRequests {
+    NSString *addressHex = @"00751E76E8199196D454941C45D1B3A323F1433BD6";
+    NSString *change = [NSString stringWithFormat:@"V1/%@/%@/1/1/%@", addressHex, addressHex, addressHex];
+    NSString *hdPrefix = [NSString stringWithFormat:@"V5/%@/1/%@/1/", addressHex, addressHex];
+    XCTAssertNil([QRCodeTxTransport formatQRCodeTransport:change]);
+    XCTAssertNil([QRCodeTxTransport formatQRCodeTransport:[hdPrefix stringByAppendingString:@"0"]]);
+    XCTAssertNil([QRCodeTxTransport formatQRCodeTransport:[hdPrefix stringByAppendingString:@"0$7"]]);
+}
+
+- (void)handleResult:(NSString *)result byReader:(ScanQrCodeViewController *)reader {
+    self.scanResult = result;
+}
+
+- (void)testWrongPageAndChangedTotalPreserveProgress {
+    ScanQrCodeTransportViewController *scan = [[ScanQrCodeTransportViewController alloc]
+            initWithDelegate:self title:nil pageName:@"QR"];
+    [scan.scanDelegate handleResult:@"2/1/b" byReader:nil];
+    XCTAssertTrue([scan.scanMessage containsString:@"1"]);
+    [scan.scanDelegate handleResult:@"2/0/a" byReader:nil];
+    [scan.scanDelegate handleResult:@"1/1/x" byReader:nil];
+    XCTAssertNil(self.scanResult);
+    [scan.scanDelegate handleResult:@"2/1/b" byReader:nil];
+    [scan.scanDelegate handleResult:@"2/2/c" byReader:nil];
+    XCTAssertEqualObjects(self.scanResult, @"abc");
+}
 
 - (void)setUp
 {

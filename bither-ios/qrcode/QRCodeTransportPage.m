@@ -22,25 +22,52 @@
 
 @implementation QRCodeTransportPage
 + (QRCodeTransportPage *)formatQrCodeString:(NSString *)text {
-    if (![BTQRCodeUtil verifyQrcodeTransport:text]) {
+    if (text.length == 0 || ![BTQRCodeUtil verifyQrcodeTransport:text]) {
         return nil;
     }
-    QRCodeTransportPage *qrCodePage = [[QRCodeTransportPage alloc] init];
-    NSArray *strArray = [BTQRCodeUtil splitQRCode:text];;
-    if ([StringUtil isPureLongLong:[strArray objectAtIndex:0]] && [StringUtil isPureLongLong:[strArray objectAtIndex:1]]) {
-        NSString *sumPageStr = strArray[0];
-        NSString *currentPageStr = strArray[1];
-        NSInteger length = sumPageStr.length + currentPageStr.length + 2;
-        [qrCodePage setSumPage:[sumPageStr intValue] + 1];
-        [qrCodePage setCurrentPage:[currentPageStr intValue]];
-        [qrCodePage setContent:[text substringFromIndex:length]];
-
-    } else {
-        [qrCodePage setSumPage:1];
-        [qrCodePage setContent:text];
+    NSArray<NSString *> *fields = [BTQRCodeUtil splitQRCode:text];
+    QRCodeTransportPage *page = [[QRCodeTransportPage alloc] init];
+    page.sumPage = 1;
+    page.content = text;
+    if (![StringUtil isPureLongLong:fields.firstObject]) {
+        return page;
     }
-    return qrCodePage;
+    // A numeric legacy public key is longer than any valid page number.
+    long long lastPage = fields.firstObject.longLongValue;
+    if (lastPage >= INT_MAX && [self isValidMonitorQRCode:text]) {
+        return page;
+    }
+    if (fields.count < 2 || fields[1].length == 0) {
+        return nil;
+    }
+    if (![StringUtil isPureLongLong:fields[1]]) {
+        return page;
+    }
 
+    NSUInteger offset = fields[0].length + fields[1].length + 2;
+    long long currentPage = fields[1].longLongValue;
+    if (offset >= text.length || lastPage < 0 || lastPage >= INT_MAX ||
+            currentPage < 0 || currentPage > lastPage) {
+        return nil;
+    }
+    page.sumPage = (int)lastPage + 1;
+    page.currentPage = (int)currentPage;
+    page.content = [text substringFromIndex:offset];
+    return page;
+}
+
++ (BOOL)isValidMonitorQRCode:(NSString *)content {
+    if (content.length == 0) {
+        return NO;
+    }
+    NSPredicate *publicKey = [NSPredicate predicateWithFormat:@"SELF MATCHES %@",
+                              @"\\+?(?:0[23][0-9a-fA-F]{64}|04[0-9a-fA-F]{128})"];
+    for (NSString *key in [BTQRCodeUtil splitQRCode:content]) {
+        if (![publicKey evaluateWithObject:key]) {
+            return NO;
+        }
+    }
+    return YES;
 }
 
 + (NSString *)formatQRCodeTran:(NSArray *)qrCodeTransportPages {

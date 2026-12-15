@@ -27,6 +27,7 @@
 #import "MonitorSetting.h"
 #import "ScanQrCodeViewController.h"
 #import "ScanQrCodeTransportViewController.h"
+#import "QRCodeTransportPage.h"
 #import "DialogProgress.h"
 #import "StringUtil.h"
 #import "KeyUtil.h"
@@ -38,7 +39,6 @@
 
 @interface MonitorSetting () <ScanQrCodeDelegate>
 @property(weak) UIViewController *vc;
-@property (nonatomic,copy)NSString *senderResut;
 @property NSArray* addressList;
 @end
 
@@ -76,22 +76,22 @@ static MonitorSetting *monitorSetting;
 }
 
 - (void)handleResult:(NSString *)result byReader:(ScanQrCodeViewController *)reader {
-    _senderResut = result;
     self.addressList = nil;
     [reader.presentingViewController dismissViewControllerAnimated:YES completion:^{
-        [self handleResult];
+        [self handleResult:result];
     }];
 }
-- (void)handleResult{
-    if ([self checkQrCodeContent:_senderResut]) {
+
+- (void)handleResult:(NSString *)result {
+    if ([QRCodeTransportPage isValidMonitorQRCode:result]) {
         DialogProgress *dp = [[DialogProgress alloc] initWithMessage:NSLocalizedString(@"Please wait…", nil)];
         [dp showInWindow:self.vc.view.window completion:^{
             dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-                [self processQrCodeContent:_senderResut dp:dp];
+                [self processQrCodeContent:result dp:dp];
             });
         }];
     } else {
-        if (_senderResut.isValidBitcoinAddress || [StringUtil isValidBitcoinBIP21Address:_senderResut]) {
+        if (result.isValidBitcoinAddress || [StringUtil isValidBitcoinBIP21Address:result]) {
             [self showMsg:NSLocalizedString(@"add_address_watch_only_scanned_address_warning", nil)];
         } else {
             [self showMsg:NSLocalizedString(@"Monitor Bither Cold failed.", nil)];
@@ -111,12 +111,8 @@ static MonitorSetting *monitorSetting;
     NSMutableArray *addressList = [NSMutableArray new];
     NSMutableArray *addressStrList = [NSMutableArray new];
     for (NSString *temp in strs) {
-        BOOL isXRandom = NO;
-        NSString *pubStr = temp;
-        if ([temp rangeOfString:XRANDOM_FLAG].location != NSNotFound) {
-            pubStr = [temp substringFromIndex:1];
-            isXRandom = YES;
-        }
+        BOOL isXRandom = [temp hasPrefix:XRANDOM_FLAG];
+        NSString *pubStr = isXRandom ? [temp substringFromIndex:XRANDOM_FLAG.length] : temp;
         BTKey *key = [BTKey keyWithPublicKey:[pubStr hexToData]];
         key.isFromXRandom = isXRandom;
         if (!key.publicKey) {
@@ -154,18 +150,6 @@ static MonitorSetting *monitorSetting;
             });
         });
     }];
-}
-
-- (BOOL)checkQrCodeContent:(NSString *)content {
-    NSArray *strs = [BTQRCodeUtil splitQRCode:content];
-    for (NSString *str in strs) {
-        BOOL checkCompress = (str.length == 66) || (str.length == 67 && [str rangeOfString:XRANDOM_FLAG].location != NSNotFound);
-        BOOL checkUncompress = (str.length == 130) || (str.length == 131 && [str rangeOfString:XRANDOM_FLAG].location != NSNotFound);
-        if (!checkCompress && !checkUncompress) {
-            return NO;
-        }
-    }
-    return YES;
 }
 
 @end

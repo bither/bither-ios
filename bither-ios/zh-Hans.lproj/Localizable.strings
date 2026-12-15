@@ -182,6 +182,9 @@
 /* No comment provided by engineer. */
 "Scan %@\nPage %d, Total %d" = "扫描 %1$@\n第%2$d页, 共%3$d页";
 
+"scan_qr_invalid_page" = "二维码格式或总页数不符。\n请扫描同一组的第 %d 页。";
+"scan_qr_wrong_page" = "当前扫描的是第 %2$d 页。\n请先扫描第 %1$d 页。";
+
 /* No comment provided by engineer. */
 "Scan Bitcoin Address" = "扫描比特币地址";
 

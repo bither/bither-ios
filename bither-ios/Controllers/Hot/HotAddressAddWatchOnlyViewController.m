@@ -20,6 +20,7 @@
 #import "HotAddressAddViewController.h"
 #import <Bitheri/BTAddressManager.h>
 #import "ScanQrCodeTransportViewController.h"
+#import "QRCodeTransportPage.h"
 #import "DialogProgress.h"
 #import "KeyUtil.h"
 #import "BTQRCodeUtil.h"
@@ -51,7 +52,7 @@
 
 - (void)handleResult:(NSString *)result byReader:(ScanQrCodeViewController *)reader {
     [reader.presentingViewController dismissViewControllerAnimated:YES completion:^{
-        if ([self checkQrCodeContent:result]) {
+        if ([QRCodeTransportPage isValidMonitorQRCode:result]) {
             DialogProgress *dp = [[DialogProgress alloc] initWithMessage:NSLocalizedString(@"Please wait…", nil)];
             [dp showInWindow:self.view.window completion:^{
                 dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
@@ -81,12 +82,8 @@
     NSMutableArray *addressList = [NSMutableArray new];
     NSMutableArray *addressStrList = [NSMutableArray new];
     for (NSString *temp in strs) {
-        BOOL isXRandom = NO;
-        NSString *pubStr = temp;
-        if ([temp rangeOfString:XRANDOM_FLAG].location != NSNotFound) {
-            pubStr = [temp substringFromIndex:1];
-            isXRandom = YES;
-        }
+        BOOL isXRandom = [temp hasPrefix:XRANDOM_FLAG];
+        NSString *pubStr = isXRandom ? [temp substringFromIndex:XRANDOM_FLAG.length] : temp;
         BTKey *key = [BTKey keyWithPublicKey:[pubStr hexToData]];
         key.isFromXRandom = isXRandom;
         if (!key.publicKey) {
@@ -111,15 +108,4 @@
 
 }
 
-- (BOOL)checkQrCodeContent:(NSString *)content {
-    NSArray *strs = [BTQRCodeUtil splitQRCode:content];
-    for (NSString *str in strs) {
-        BOOL checkCompress = (str.length == 66) || (str.length == 67 && [str rangeOfString:XRANDOM_FLAG].location != NSNotFound);
-        BOOL checkUncompress = (str.length == 130) || (str.length == 131 && [str rangeOfString:XRANDOM_FLAG].location != NSNotFound);
-        if (!checkCompress && !checkUncompress) {
-            return NO;
-        }
-    }
-    return YES;
-}
 @end

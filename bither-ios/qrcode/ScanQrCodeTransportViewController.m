@@ -72,7 +72,7 @@
     if (_pages.count == 0) {
         return [NSString stringWithFormat:NSLocalizedString(@"Scan %@", nil), self.pageName];
     } else {
-        return [NSString stringWithFormat:NSLocalizedString(@"Scan %@\nPage %d, Total %d", nil), self.pageName, _pages.count + 1, _totalPage];
+        return [NSString stringWithFormat:NSLocalizedString(@"Scan %@\nPage %d, Total %d", nil), self.pageName, (int)_pages.count + 1, (int)_totalPage];
     }
 }
 
@@ -95,10 +95,15 @@
     if (![StringUtil compareString:_lastResult compare:result]) {
         _lastResult = result;
         QRCodeTransportPage *page = [QRCodeTransportPage formatQrCodeString:result];
-        if (page && page.currentPage == _pages.count) {
+        if (!page || (_pages.count > 0 && page.sumPage != _totalPage)) {
+            self.scanMessage = [NSString stringWithFormat:NSLocalizedString(@"scan_qr_invalid_page", nil), (int)_pages.count + 1];
+        } else if (page.currentPage != _pages.count) {
+            self.scanMessage = [NSString stringWithFormat:NSLocalizedString(@"scan_qr_wrong_page", nil), (int)_pages.count + 1, page.currentPage + 1];
+        } else {
             _totalPage = page.sumPage;
             [_pages addObject:page];
             [reader playSuccessSound];
+            self.scanMessage = [self pageMessage];
 
             if (!page.hasNextPage) {
                 NSString *r = [QRCodeTransportPage formatQRCodeTran:_pages];
@@ -107,7 +112,6 @@
                 }
             }
         }
-        self.scanMessage = [self pageMessage];
         [reader vibrate];
     }
 }

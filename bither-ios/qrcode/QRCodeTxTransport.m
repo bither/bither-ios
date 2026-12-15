@@ -36,6 +36,9 @@
     QRCodeTxTransport *qrCodeTx;
     TxTransportType txTransportType = -1;
     NSArray *strArray = [BTQRCodeUtil splitQRCode:str];
+    if (strArray.count < 5) {
+        return nil;
+    }
     int hdmIndex = NO_HDM_INDEX;
     NSString *str1 = strArray[0];
     if ([QRCodeTxTransport hasVersion:str1]) {
@@ -72,6 +75,9 @@
         NSMutableArray *paths = [NSMutableArray new];
         for (NSString *s in strs) {
             NSArray *hs = [s componentsSeparatedByString:QR_CODE_SECONDARY_SPLIT];
+            if (hs.count < 3) {
+                return nil;
+            }
             PathTypeIndex *path = [PathTypeIndex new];
             path.pathType = ((NSString *) hs[0]).intValue;
             path.index = ((NSString *) hs[1]).intValue;
@@ -105,7 +111,7 @@
 
 + (QRCodeTxTransport *)changeFormatQRCodeTransport:(NSArray *)strArray {
     QRCodeTxTransport *qrCodeTx = [[QRCodeTxTransport alloc] init];
-    if (strArray.count < 5) {
+    if (strArray.count < 6) {
         return nil;
     }
     NSString *address = [[strArray objectAtIndex:0] hexToBase58check];

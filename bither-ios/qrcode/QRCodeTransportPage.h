@@ -26,6 +26,8 @@
 
 + (QRCodeTransportPage *)formatQrCodeString:(NSString *)text;
 
++ (BOOL)isValidMonitorQRCode:(NSString *)content;
+
 + (NSString *)formatQRCodeTran:(NSArray *)qrCodeTransportPages;
 
 + (NSArray *)getQrCodeStringList:(NSString *)str;
