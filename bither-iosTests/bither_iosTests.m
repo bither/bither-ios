@@ -17,6 +17,7 @@
 //  limitations under the License.
 
 #import <XCTest/XCTest.h>
+#import "AppDelegate.h"
 
 @interface bither_iosTests : XCTestCase
 
@@ -36,9 +37,14 @@
     [super tearDown];
 }
 
-- (void)testExample
+- (void)testWalletWindowsBelongToTheConnectedScene
 {
- //   XCTFail(@"No implementation for \"%s\"", __PRETTY_FUNCTION__);
+    UIWindow *wallet = ApplicationDelegate.window;
+    UIWindowScene *scene = wallet.windowScene;
+    XCTAssertNotNil(wallet.rootViewController);
+    XCTAssertTrue([UIApplication.sharedApplication.connectedScenes containsObject:scene]);
+    XCTAssertEqual(((id<UIWindowSceneDelegate>)scene.delegate).window, wallet);
+    XCTAssertEqual([AppDelegate notificationWindow].windowScene, scene);
 }
 
 @end

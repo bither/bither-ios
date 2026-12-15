@@ -71,8 +71,22 @@ static StatusBarNotificationWindow *notificationWindow;
     [CrashLog initCrashLog];
     
     [BTBIP39 sharedInstance].wordList = [BTWordsTypeManager instance].getWordsTypeValueForUserDefaults;
-    
+
+    if ([application respondsToSelector:@selector(registerUserNotificationSettings:)]) {
+        [application registerUserNotificationSettings:[UIUserNotificationSettings settingsForTypes:UIUserNotificationTypeBadge | UIUserNotificationTypeSound | UIUserNotificationTypeAlert categories:nil]];
+    }
+    [self hdAccountPaymentAddressChanged:nil];
+    [self updateGroupBalance];
+    [self upgrade];
+    return YES;
+}
+
+- (void)prepareWalletInterface {
+    notificationWindow = [[StatusBarNotificationWindow alloc] initWithOriWindow:self.window];
     if ([UpgradeUtil needUpgradeKeyFromFileToDB]) {
+        // The initial storyboard starts SPV sync and can replace the root during key migration.
+        self.window.rootViewController = [UIViewController new];
+        [self.window makeKeyAndVisible];
         DialogProgress *dp = [[DialogProgress alloc] initWithMessage:NSLocalizedString(@"Please wait…", nil)];
         __block  DialogProgress *sslfDp = dp;
         [dp showInWindow:self.window completion:^{
@@ -91,19 +105,6 @@ static StatusBarNotificationWindow *notificationWindow;
     } else {
         [self loadViewController];
     }
-
-    if ([[UIApplication sharedApplication] respondsToSelector:@selector(registerUserNotificationSettings:)]) {
-        [[UIApplication sharedApplication] registerUserNotificationSettings:[UIUserNotificationSettings settingsForTypes:UIUserNotificationTypeBadge | UIUserNotificationTypeSound | UIUserNotificationTypeAlert categories:nil]];
-    }
-
-    [self hdAccountPaymentAddressChanged:nil];
-    [self updateGroupBalance];
-    
-    [self upgrade];
-
-    //   [[BTSettings instance] openBitheriConsole];
-    
-    return YES;
 }
 
 - (void)upgrade {
@@ -119,6 +120,8 @@ static StatusBarNotificationWindow *notificationWindow;
 }
 
 - (void)loadViewController {
+    self.window.rootViewController = [[UIStoryboard storyboardWithName:@"MainStoryboard" bundle:nil] instantiateInitialViewController];
+    [self.window makeKeyAndVisible];
     if (![self isAddAd]) {
         [self continueToLoadViewController];
     }
@@ -152,7 +155,6 @@ static StatusBarNotificationWindow *notificationWindow;
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reachabilityChange) name:kReachabilityChangedNotification object:nil];
         
     }];
-    notificationWindow = [[StatusBarNotificationWindow alloc] initWithOriWindow:self.window];
     [[PinCodeUtil instance] becomeActive];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(notification:) name:BitherBalanceChangedNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(hdAccountPaymentAddressChanged:) name:kHDAccountPaymentAddressChangedNotification object:nil];
@@ -178,9 +180,7 @@ static StatusBarNotificationWindow *notificationWindow;
     [self updateGroupBalance];
 }
 
-- (void)applicationDidEnterBackground:(UIApplication *)application {
-    // Use this method to release shared resources, save user data, invalidate timers, and store enough application state information to restore your application to its current state in case it is terminated later.
-    // If your application supports background execution, this method is called instead of applicationWillTerminate: when the user quits.
+- (void)pauseWallet {
     [self callInHot:^{
         [[BitherTime instance] pause];
     }];
@@ -189,7 +189,8 @@ static StatusBarNotificationWindow *notificationWindow;
     }];
 }
 
-- (void)applicationWillEnterForeground:(UIApplication *)application {
+- (void)resumeWallet {
+    if ([UpgradeUtil needUpgradeKeyFromFileToDB]) return;
     [self callInHot:^{
         [[BitherTime instance] resume];
         [TrendingGraphicData clearCache];
@@ -206,15 +207,10 @@ static StatusBarNotificationWindow *notificationWindow;
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reachabilityChange) name:kReachabilityChangedNotification object:nil];
 
     }];
-    // Called as part of the transition from the background to the inactive state; here you can undo many of the changes made on entering the background.
 }
 
 - (BOOL)application:(UIApplication *)application shouldAllowExtensionPointIdentifier:(UIApplicationExtensionPointIdentifier)extensionPointIdentifier {
     return NO;
-}
-
-- (void)applicationDidBecomeActive:(UIApplication *)application {
-    // Restart any tasks that were paused (or not yet started) while the application was inactive. If the application was previously in the background, optionally refresh the user interface.
 }
 
 - (void)applicationWillTerminate:(UIApplication *)application {
@@ -361,10 +357,6 @@ static StatusBarNotificationWindow *notificationWindow;
     }
 }
 
-- (void)applicationWillResignActive:(UIApplication *)application {
-    application.applicationIconBadgeNumber = 0;
-}
-
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self name:BitherBalanceChangedNotification object:nil];
     [self callInCold:^{
@@ -420,5 +412,49 @@ static StatusBarNotificationWindow *notificationWindow;
         }
     }];
 }
+@end
+
+@interface BitherSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property (nonatomic, strong) UIWindow *window;
+@property (nonatomic) BOOL resumingWallet;
+@end
+
+@implementation BitherSceneDelegate
+
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+    if (![scene isKindOfClass:[UIWindowScene class]]) return;
+    UIWindowScene *windowScene = (UIWindowScene *)scene;
+    AppDelegate *app = ApplicationDelegate;
+    if (app.window) {
+        // Reattach the single wallet UI without repeating key migration or resetting the PIN screen.
+        self.resumingWallet = YES;
+        self.window = app.window;
+        self.window.windowScene = windowScene;
+        [AppDelegate notificationWindow].windowScene = windowScene;
+        [self.window makeKeyAndVisible];
+        return;
+    }
+
+    self.window = [[UIWindow alloc] initWithWindowScene:windowScene];
+    app.window = self.window;
+    [app prepareWalletInterface];
+}
+
+- (void)sceneDidEnterBackground:(UIScene *)scene {
+    self.resumingWallet = YES;
+    [ApplicationDelegate pauseWallet];
+}
+
+- (void)sceneWillEnterForeground:(UIScene *)scene {
+    if (self.resumingWallet) {
+        self.resumingWallet = NO;
+        [ApplicationDelegate resumeWallet];
+    }
+}
+
+- (void)sceneWillResignActive:(UIScene *)scene {
+    [UIApplication sharedApplication].applicationIconBadgeNumber = 0;
+}
+
 @end
 

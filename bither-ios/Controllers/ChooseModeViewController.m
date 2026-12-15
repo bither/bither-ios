@@ -17,6 +17,7 @@
 //  limitations under the License.
 
 #import "ChooseModeViewController.h"
+#import "PinCodeViewController.h"
 #import "UIColor+Util.h"
 #import "BlockUtil.h"
 #import "UserDefaultsUtil.h"
@@ -38,6 +39,7 @@
 @interface ChooseModeViewController () {
     void(^coldNetCheckCompletion)(BOOL);
 }
+@property(strong, nonatomic) IOS7ContainerViewController *pendingWallet;
 @property(weak, nonatomic) IBOutlet UIView *vColdContainer;
 @property(weak, nonatomic) IBOutlet UIView *vHotContainer;
 @property(weak, nonatomic) IBOutlet UIView *vColdIcon;
@@ -110,6 +112,14 @@
                 [self.vColdNetCheck beginCheck:coldNetCheckCompletion];
             }];
         }
+    }
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (self.pendingWallet && !self.presentedViewController) {
+        self.view.window.rootViewController = self.pendingWallet;
+        self.pendingWallet = nil;
     }
 }
 
@@ -349,6 +359,11 @@
     [UIView animateWithDuration:kChooseModeStateTransactionDuration animations:^{
         zoom.transform = CGAffineTransformMakeScale(2, 2);
     }                completion:^(BOOL finished) {
+        // Replacing the root while the PIN is presented would dismiss the lock screen.
+        if ([self.presentedViewController isKindOfClass:[PinCodeViewController class]]) {
+            self.pendingWallet = container;
+            return;
+        }
         [UIApplication sharedApplication].keyWindow.rootViewController = container;
     }];
 }
