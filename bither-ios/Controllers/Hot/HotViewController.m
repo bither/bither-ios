@@ -27,7 +27,7 @@
 #import "UIViewController+PiShowBanner.h"
 #import "UploadAndDowloadFileFactory.h"
 #import "DialogFirstRunWarning.h"
-#import "NetworkUtil.h"
+#import "Reachability.h"
 #import "DialogAlert.h"
 
 @interface HotViewController ()
@@ -41,6 +41,8 @@
 @property (weak, nonatomic) IBOutlet UIView *vAlert;
 @property (weak, nonatomic) IBOutlet UIActivityIndicatorView *aivAlert;
 @property (weak, nonatomic) IBOutlet UILabel *lblAlert;
+@property (strong, nonatomic) Reachability *reachability;
+@property (copy, nonatomic) NSString *syncAlert;
 
 @end
 
@@ -60,6 +62,10 @@
     self.pvSync.progress = 0;
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(syncProgress:) name:BTPeerManagerSyncProgressNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(addressTxLoading:) name:BTAddressTxLoadingNotification object:nil];
+    self.reachability = [Reachability reachabilityForInternetConnection];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reachabilityChange:) name:kReachabilityChangedNotification object:self.reachability];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reachabilityChange:) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [self.reachability startNotifier];
 }
 
 - (void)initTabs {
@@ -105,6 +111,7 @@
     [super viewWillAppear:animated];
     
     [self.navigationController setNavigationBarHidden:YES animated:NO];
+    [self showAlert:self.syncAlert];
     if (![[BTPeerManager instance] connected]) {
         [[PeerUtil instance] startPeer];
     }
@@ -213,21 +220,13 @@
 }
 
 - (void)showAlert:(NSString *)alert {
-    NSString *tAlert = alert;
-    if (tAlert == NULL) {
-        BOOL isNoNetwork = ![NetworkUtil isEnableWIFI] && ![NetworkUtil isEnable3G];
-        if (isNoNetwork) {
-            tAlert = NSLocalizedString(@"tip_network_error", nil);
-            [[Reachability reachabilityForInternetConnection] startNotifier];
-            [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reachabilityChange) name:kReachabilityChangedNotification object:nil];
-        } else {
-            [[NSNotificationCenter defaultCenter] removeObserver:self name:kReachabilityChangedNotification object:nil];
-        }
-    }
+    self.syncAlert = alert;
+    if (!self.isViewLoaded || !self.lblAlert) return;
+    NSString *tAlert = self.reachability.currentReachabilityStatus == NotReachable ? NSLocalizedString(@"tip_network_error", nil) : alert;
     BOOL isHiddenAlert = tAlert == NULL;
     if (!isHiddenAlert) {
         self.lblAlert.text = tAlert;
-        CGSize lblSize = [alert boundingRectWithSize:CGSizeMake(self.view.frame.size.width - 48, CGFLOAT_MAX) options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading attributes:@{NSFontAttributeName : self.lblAlert.font, NSParagraphStyleAttributeName : [NSParagraphStyle defaultParagraphStyle]} context:nil].size;
+        CGSize lblSize = [tAlert boundingRectWithSize:CGSizeMake(self.view.frame.size.width - 48, CGFLOAT_MAX) options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading attributes:@{NSFontAttributeName : self.lblAlert.font, NSParagraphStyleAttributeName : [NSParagraphStyle defaultParagraphStyle]} context:nil].size;
         self.vAlert.frame = CGRectMake(0, _vAlert.frame.origin.y, _vAlert.frame.size.width, MAX(lblSize.height + 24, 36));
     }
     CGFloat pageY = isHiddenAlert ? TabBarHeight : TabBarHeight + _vAlert.frame.size.height;
@@ -237,8 +236,9 @@
     [self.vAlert setHidden:isHiddenAlert];
 }
 
-- (void)reachabilityChange {
-    [self showAlert:NULL];
+- (void)reachabilityChange:(NSNotification *)notification {
+    [self showAlert:self.syncAlert];
+    [[PeerUtil instance] networkChanged:self.reachability.currentReachabilityStatus];
 }
 
 - (void)delayHidePvSync {
@@ -256,6 +256,7 @@
 }
 
 - (void)dealloc {
+    [self.reachability stopNotifier];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 

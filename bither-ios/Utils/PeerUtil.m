@@ -23,13 +23,17 @@
 #import "BTBlockChain.h"
 #import "BTPeerManager.h"
 #import "BlockUtil.h"
-#import "NetworkUtil.h"
 #import "AppDelegate.h"
 #import "UserDefaultsUtil.h"
 
 static BOOL isRunning = NO;
-static BOOL addObserver = NO;
 static PeerUtil *peerUtil;
+
+@interface PeerUtil ()
+@property(nonatomic) BOOL waitingForNetwork;
+@property(nonatomic) BOOL observingInitialSync;
+@property(atomic) BOOL explicitlyStopped;
+@end
 
 @implementation PeerUtil
 
@@ -44,27 +48,27 @@ static PeerUtil *peerUtil;
 
 
 - (void)clearPeerAndRestart {
+    self.explicitlyStopped = NO;
     BTPeerManager *manager = [BTPeerManager instance];
     [manager clearPeers];
     BlockUtil *blocks = [BlockUtil instance];
-    if (blocks.syncSpvFinish) [manager start];
+    if (blocks.syncSpvFinish) [self connectPeer];
     else [blocks syncSpvBlockAfterPeerReset:YES];
 }
 
 - (void)startPeer {
+    self.explicitlyStopped = NO;
+    [self continuePeerStartup];
+}
+
+- (void)continuePeerStartup {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        if ([[BTSettings instance] getAppMode] != COLD) {
+        if (!self.explicitlyStopped && [[BTSettings instance] getAppMode] != COLD) {
             if ([[BlockUtil instance] syncSpvFinish]) {
                 if ([[BTPeerManager instance] doneSyncFromSPV]) {
                     [self syncSpvFromBitcoinDone];
                 } else {
-                    if (![[BTPeerManager instance] connected]) {
-                        [[BTPeerManager instance] start];
-                    }
-                    if (!addObserver) {
-                        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(syncSpvFromBitcoinDone) name:BTPeerManagerSyncFromSPVFinishedNotification object:nil];
-                        addObserver = YES;
-                    }
+                    [self connectPeer];
                 }
             } else {
                 [[BlockUtil instance] syncSpvBlock];
@@ -74,8 +78,12 @@ static PeerUtil *peerUtil;
 }
 
 - (void)syncSpvFromBitcoinDone {
-    if (addObserver) {
-        [[NSNotificationCenter defaultCenter] removeObserver:self name:BTPeerManagerSyncFromSPVFinishedNotification object:nil];
+    @synchronized (self) {
+        if (self.explicitlyStopped) return;
+        if (self.observingInitialSync) {
+            [[NSNotificationCenter defaultCenter] removeObserver:self name:BTPeerManagerSyncFromSPVFinishedNotification object:nil];
+            self.observingInitialSync = NO;
+        }
     }
     if ([[BTPeerManager instance] connected]) {
         [[BTPeerManager instance] stop];
@@ -101,25 +109,56 @@ static PeerUtil *peerUtil;
 }
 
 - (void)connectPeer {
-    BOOL downloadSpvFinish = [[BlockUtil instance] syncSpvFinish] && [[BTPeerManager instance] doneSyncFromSPV];
-    BOOL walletIsSyncComplete = [[BTAddressManager instance] allSyncComplete];
-    BOOL networkIsAvailable = ![[UserDefaultsUtil instance] getSyncBlockOnlyWifi] || [NetworkUtil isEnableWIFI];
-    // BOOL netWorkState=[NetworkUtil isEnableWIFI]||![[UserDefaultsUtil instance] getSyncBlockOnlyWifi];
-    BTPeerManager *peerManager = [BTPeerManager instance];
-    if (networkIsAvailable && downloadSpvFinish && walletIsSyncComplete) {
-        if (![peerManager connected]) {
-            [peerManager start];
-        }
-    } else {
-        if ([peerManager connected]) {
-            [peerManager stop];
-        }
+    @synchronized (self) {
+        // A queued start or wallet-sync callback may outlive its background fetch.
+        if (self.explicitlyStopped) return;
+        [self connectPeerOnNetwork:[Reachability reachabilityForInternetConnection].currentReachabilityStatus];
     }
 }
 
+- (void)connectPeerOnNetwork:(NetworkStatus)status {
+    BTPeerManager *peerManager = [BTPeerManager instance];
+    BOOL allowed = status == ReachableViaWiFi ||
+            (status == ReachableViaWWAN && ![[UserDefaultsUtil instance] getSyncBlockOnlyWifi]);
+    if (allowed && peerManager.connected) {
+        self.waitingForNetwork = NO;
+        return;
+    }
+    // Initial headers precede wallet sync, but use the same network policy.
+    BOOL initialSync = !peerManager.doneSyncFromSPV;
+    BOOL ready = [[BlockUtil instance] syncSpvFinish];
+    self.waitingForNetwork = ready && !allowed;
+    if (!ready || !allowed) {
+        [peerManager stop];
+    } else if (!initialSync && ![[BTAddressManager instance] allSyncComplete]) {
+        // A manual reset may still need the wallet-sync step before peers can start.
+        [peerManager stop];
+        if (![TransactionsUtil getIsReloading]) [self continuePeerStartup];
+    } else if (!peerManager.connected) {
+        if (initialSync && !self.observingInitialSync) {
+            [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(syncSpvFromBitcoinDone) name:BTPeerManagerSyncFromSPVFinishedNotification object:nil];
+            self.observingInitialSync = YES;
+        }
+        [peerManager start];
+    }
+}
+
+- (void)networkChanged:(NetworkStatus)status {
+    @synchronized (self) {
+        if ([BTSettings instance].getAppMode != HOT) return;
+        BTPeerManager *manager = [BTPeerManager instance];
+        // Import and transaction reload stop the manager explicitly. Only resume network pauses.
+        if (!manager.running && !self.waitingForNetwork) return;
+        [self connectPeerOnNetwork:status];
+    }
+}
 
 - (void)stopPeer {
-    [[BTPeerManager instance] stop];
+    @synchronized (self) {
+        self.explicitlyStopped = YES;
+        self.waitingForNetwork = NO;
+        [[BTPeerManager instance] stop];
+    }
 }
 
 

@@ -239,7 +239,7 @@ static NSData *headerHash(id value) {
     self.spvRequest = nil;
     if (saved) {
         if ([self.delegate respondsToSelector:@selector(success)]) [self.delegate success];
-        else if ([BTSettings instance].getAppMode == HOT) [[PeerUtil instance] startPeer];
+        else if ([BTSettings instance].getAppMode == HOT) [[PeerUtil instance] continuePeerStartup];
     } else if ([self.delegate respondsToSelector:@selector(error)]) {
         [self.delegate error];
     }

@@ -236,6 +236,7 @@ static StatusBarNotificationWindow *notificationWindow;
 
     // timeout after 25 seconds
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (!completion) return;
         if (syncFailedObserver) [[NSNotificationCenter defaultCenter] removeObserver:syncFailedObserver];
         syncFailedObserver = nil;
         double syncProgress = m.syncProgress;
@@ -287,10 +288,7 @@ static StatusBarNotificationWindow *notificationWindow;
 - (void)stopPeerWithFetch {
     UIApplicationState state = [UIApplication sharedApplication].applicationState;
     if (state == UIApplicationStateBackground) {
-        if ([[BTPeerManager instance] connected]) {
-            [[BTPeerManager instance] stop];
-        }
-
+        [[PeerUtil instance] stopPeer];
     }
 }
 

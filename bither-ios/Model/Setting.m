@@ -46,8 +46,14 @@
 #import "GetForkCoinsController.h"
 #import "AddressTypeUtil.h"
 #import "BTHDAccountProvider.h"
+#import "NSString+Base58.h"
 #import "DialogPassword.h"
 #import "NetworkCustomPeerViewController.h"
+
+// Older Bitheri pods only expose individual address lookups.
+@interface BTHDAccount (SegwitReadiness)
+- (BOOL)hasCompleteSegwitAddresses;
+@end
 
 @interface Setting () <DialogPasswordDelegate>
 
@@ -399,6 +405,17 @@ static Setting *ApiConfigSetting;
 
 }
 
++ (BOOL)needsHotSegwitAddresses:(BTHDAccount *)account {
+    int hotId = (int)account.getHDAccountId;
+    BTHDAccountProvider *provider = [BTHDAccountProvider instance];
+    if ([provider getSegwitExternalPub:hotId].length != 65 || [provider getSegwitInternalPub:hotId].length != 65) return YES;
+    if ([account respondsToSelector:@selector(hasCompleteSegwitAddresses)]) return ![account hasCompleteSegwitAddresses];
+    NSInteger receive = [account issuedExternalIndexForPathType:EXTERNAL_BIP49_PATH] + 1;
+    NSInteger change = [account issuedInternalIndexForPathType:INTERNAL_BIP49_PATH] + 1;
+    return ![account addressForPath:EXTERNAL_BIP49_PATH atIndex:receive].address.isValidBitcoinAddress ||
+            ![account addressForPath:INTERNAL_BIP49_PATH atIndex:change].address.isValidBitcoinAddress;
+}
+
 + (Setting *)getAddressTypeSetting {
     if (!AddressTypeSetting) {
         AddrType switchAddressType = [AddressTypeUtil getSwitchAddressType:AddressTypeUtil.isSegwitAddressType];
@@ -412,19 +429,16 @@ static Setting *ApiConfigSetting;
             }
             BTAddressManager *addressManager = [BTAddressManager instance];
             if (addressManager.hasHDAccountHot) {
+                BOOL needsSegwit = [self needsHotSegwitAddresses:addressManager.hdAccountHot];
                 if (addressManager.hasHDAccountMonitored && ![[BTHDAccountProvider instance] getSegwitExternalPub:(int) addressManager.hdAccountMonitored.getHDAccountId]) {
                     DialogAlert *dialogAlert = [[DialogAlert alloc] initWithConfirmMessage:NSLocalizedString(@"address_type_switch_hd_account_cold_no_segwit_pub_tips", nil) confirm:^{
-                        [Setting changeAddressType:controller isOpenSegwit:false];
+                        [Setting changeAddressType:controller isOpenSegwit:needsSegwit];
                     }];
                     dialogAlert.touchOutSideToDismiss = false;
                     [dialogAlert showInWindow:controller.view.window];
                 } else {
-                    if (![[BTHDAccountProvider instance] getSegwitExternalPub:(int) addressManager.hdAccountHot.getHDAccountId]) {
-                        [Setting changeAddressType:controller isOpenSegwit:true];
-                    } else {
-                        [Setting changeAddressType:controller isOpenSegwit:false];
-                    }
-                 }
+                    [Setting changeAddressType:controller isOpenSegwit:needsSegwit];
+                }
             } else if (addressManager.hasHDAccountMonitored) {
                 if (![[BTHDAccountProvider instance] getSegwitExternalPub:(int) addressManager.hdAccountMonitored.getHDAccountId]) {
                     DialogAlert *dialogAlert = [[DialogAlert alloc] initWithConfirmMessage:NSLocalizedString(@"address_type_switch_hd_account_cold_no_segwit_pub_tips", nil) confirm:^{ }];
@@ -468,12 +482,8 @@ static Setting *ApiConfigSetting;
     [dialogProgrees showInWindow:self.controller.view.window completion:^{
         [[[BTAddressManager instance] hdAccountHot] addSegwitPub:password complete:^(BOOL isSuccess) {
             [dialogProgrees dismiss];
-            if (isSuccess) {
-                if (![[BTHDAccountProvider instance] getSegwitExternalPub:(int)[[BTAddressManager instance] hdAccountHot].getHDAccountId]) {
-                    [Setting showMessage:self.controller msg:NSLocalizedString(@"address_type_switch_failure_tips", nil)];
-                } else {
-                    [Setting changeAddressTypeSuccess:self.controller];
-                }
+            if (isSuccess && ![Setting needsHotSegwitAddresses:[BTAddressManager instance].hdAccountHot]) {
+                [Setting changeAddressTypeSuccess:self.controller];
             } else {
                 [Setting showMessage:self.controller msg:NSLocalizedString(@"address_type_switch_failure_tips", nil)];
             }

@@ -18,11 +18,15 @@
 
 #import <Foundation/Foundation.h>
 #import "BitherSetting.h"
+#import "Reachability.h"
 
 @interface PeerUtil : NSObject
 + (PeerUtil *)instance;
 
 - (void)startPeer;
+// A deferred SPV completion must respect a stop requested after startup.
+- (void)continuePeerStartup;
+- (void)networkChanged:(NetworkStatus)status;
 - (void)clearPeerAndRestart;
 
 - (void)stopPeer;

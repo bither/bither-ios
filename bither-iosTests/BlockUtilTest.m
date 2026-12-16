@@ -22,6 +22,10 @@
 #import "BlockUtil.h"
 #import "BitherApi.h"
 #import "PeerUtil.h"
+#import "TransactionsUtil.h"
+#import "AppDelegate.h"
+#import "HotViewController.h"
+#import "BTAddressManager.h"
 #import "BTBlockChain.h"
 #import "BTBlockProvider.h"
 #import "BTPeerManager.h"
@@ -46,6 +50,11 @@ static Class walletClass(Class cls) {
 @interface PeerRestartRecorder : NSObject
 @property(strong) NSMutableArray *events;
 @property BOOL running;
+@property BOOL connected;
+@property BOOL doneSyncFromSPV;
+@property BOOL syncSpvFinish;
+@property BOOL allSyncComplete;
+@property NetworkStatus currentReachabilityStatus;
 @property(strong) BTBlock *confirmed;
 @property(strong) BTBlock *pendingHeightCheck;
 @property(copy) void (^verify)(BOOL);
@@ -59,8 +68,27 @@ static Class walletClass(Class cls) {
     self.verify = completion;
 }
 - (void)clearPeers { [self.events addObject:@"clear"]; }
-- (void)start { [self.events addObject:@"start"]; }
-- (void)startPeer { [self.events addObject:@"resume"]; }
+- (void)start { self.running = YES; [self.events addObject:@"start"]; }
+- (void)stop { self.running = self.connected = NO; [self.events addObject:@"stop"]; }
+- (void)continuePeerStartup { [self.events addObject:@"resume"]; }
+@end
+
+@interface AppDelegate (NetworkTests)
+- (void)stopPeerWithFetch;
+@end
+
+@interface HotViewController (NetworkTests)
+- (void)showAlert:(NSString *)alert;
+- (void)reachabilityChange:(NSNotification *)note;
+@end
+
+// Exercise the banner without loading the wallet tabs or starting their network requests.
+@interface TestHotViewController : HotViewController
+@end
+
+@implementation TestHotViewController
+- (void)loadView { self.view = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 640)]; }
+- (void)viewDidLoad {}
 @end
 
 @interface BlockUtilTest : XCTestCase <DowloadSpvDelegate>
@@ -74,6 +102,175 @@ static Class walletClass(Class cls) {
 
 - (void)success { self.successes++; }
 - (void)error { self.failures++; }
+
+- (void)withHotPeers:(void (^)(PeerUtil *, PeerRestartRecorder *))test {
+    PeerRestartRecorder *recorder = [PeerRestartRecorder new];
+    recorder.events = [NSMutableArray array];
+    recorder.running = recorder.connected = YES;
+    recorder.syncSpvFinish = recorder.doneSyncFromSPV = recorder.allSyncComplete = YES;
+    Method peer = class_getClassMethod(walletClass(BTPeerManager.class), @selector(instance));
+    Method blocks = class_getClassMethod(BlockUtil.class, @selector(instance));
+    Method addresses = class_getClassMethod(walletClass(BTAddressManager.class), @selector(instance));
+    IMP stub = imp_implementationWithBlock(^id(id receiver) { return recorder; });
+    IMP oldPeer = method_setImplementation(peer, stub);
+    IMP oldBlocks = method_setImplementation(blocks, stub);
+    IMP oldAddresses = method_setImplementation(addresses, stub);
+    UserDefaultsUtil *defaults = [UserDefaultsUtil instance];
+    BOOL wifi = defaults.getSyncBlockOnlyWifi;
+    AppMode mode = [BTSettings instance].getAppMode;
+    @try {
+        [[BTSettings instance] setAppMode:HOT];
+        [defaults setSyncBlockOnlyWifi:YES];
+        test([PeerUtil new], recorder);
+    } @finally {
+        method_setImplementation(peer, oldPeer);
+        method_setImplementation(blocks, oldBlocks);
+        method_setImplementation(addresses, oldAddresses);
+        imp_removeBlock(stub);
+        [defaults setSyncBlockOnlyWifi:wifi];
+        [[BTSettings instance] setAppMode:mode];
+        if (mode == NoChoose) [NSUserDefaults.standardUserDefaults removeObjectForKey:@"app_mode"];
+    }
+}
+
+- (void)testHotWalletNetworkRecoveryRespectsWifiAndExplicitStop {
+    [self withHotPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        [peers networkChanged:ReachableViaWiFi];
+        XCTAssertEqual(recorder.events.count, 0u);
+        [peers networkChanged:NotReachable];
+        XCTAssertFalse(recorder.running);
+        [peers networkChanged:ReachableViaWWAN];
+        XCTAssertFalse(recorder.running);
+        [peers networkChanged:ReachableViaWiFi];
+        XCTAssertTrue(recorder.running);
+        [peers networkChanged:NotReachable];
+        [peers stopPeer];
+        [peers networkChanged:ReachableViaWiFi];
+        XCTAssertFalse(recorder.running);
+        [[UserDefaultsUtil instance] setSyncBlockOnlyWifi:NO];
+        recorder.running = YES;
+        [peers networkChanged:NotReachable];
+        [[BTSettings instance] setAppMode:COLD];
+        [peers networkChanged:ReachableViaWWAN];
+        XCTAssertFalse(recorder.running);
+        [[BTSettings instance] setAppMode:HOT];
+        [peers networkChanged:ReachableViaWWAN];
+        XCTAssertTrue(recorder.running);
+    }];
+}
+
+- (void)testActiveWalletResetResumesTransactionSyncOnAllowedNetwork {
+    [self withHotPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        Method network = class_getClassMethod(walletClass(Reachability.class), @selector(reachabilityForInternetConnection));
+        Method sync = class_getClassMethod(TransactionsUtil.class, @selector(syncWallet:andErrorCallBack:addressTxLoading:));
+        __block XCTestExpectation *resumed;
+        IMP reachability = imp_implementationWithBlock(^id(id receiver) { return recorder; });
+        IMP wallet = imp_implementationWithBlock(^(id receiver, VoidBlock done, ErrorHandler error, StringBlock loading) {
+            [recorder.events addObject:@"sync"];
+            recorder.allSyncComplete = YES;
+            done();
+            [resumed fulfill];
+        });
+        IMP oldNetwork = method_setImplementation(network, reachability);
+        IMP oldSync = method_setImplementation(sync, wallet);
+        @try {
+            for (NSNumber *status in @[@(ReachableViaWiFi), @(ReachableViaWWAN)]) {
+                recorder.connected = recorder.running = recorder.allSyncComplete = NO;
+                [recorder.events removeAllObjects];
+                recorder.currentReachabilityStatus = status.intValue;
+                resumed = [self expectationWithDescription:@"Wallet sync finishes before peer startup"];
+                [peers clearPeerAndRestart];
+                if (status.intValue == ReachableViaWWAN) {
+                    XCTAssertFalse(recorder.running);
+                    XCTAssertFalse([recorder.events containsObject:@"sync"]);
+                    recorder.currentReachabilityStatus = ReachableViaWiFi;
+                    [peers networkChanged:ReachableViaWiFi];
+                }
+                [self waitForExpectationsWithTimeout:2 handler:nil];
+                XCTAssertTrue(recorder.running);
+                XCTAssertEqualObjects(recorder.events.firstObject, @"clear");
+                XCTAssertLessThan([recorder.events indexOfObject:@"sync"], [recorder.events indexOfObject:@"start"]);
+            }
+        } @finally {
+            method_setImplementation(network, oldNetwork);
+            method_setImplementation(sync, oldSync);
+            imp_removeBlock(reachability);
+            imp_removeBlock(wallet);
+        }
+    }];
+}
+
+- (void)testInitialHeadersWaitForWifiBeforeWalletSync {
+    [self withHotPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        recorder.doneSyncFromSPV = recorder.allSyncComplete = NO;
+        [peers networkChanged:ReachableViaWWAN];
+        XCTAssertFalse(recorder.running);
+        [peers networkChanged:ReachableViaWiFi];
+        XCTAssertTrue(recorder.running);
+        [peers networkChanged:NotReachable];
+        [peers stopPeer];
+        [peers networkChanged:ReachableViaWiFi];
+        XCTAssertFalse(recorder.running);
+    }];
+}
+
+- (void)testBackgroundFetchStopsPendingRetriesAndNetworkResumeOnlyInBackground {
+    [self withHotPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        UIApplication *app = UIApplication.sharedApplication;
+        AppDelegate *delegate = (AppDelegate *)app.delegate;
+        __block UIApplicationState state = UIApplicationStateActive;
+        Method appState = class_getInstanceMethod(app.class, @selector(applicationState));
+        Method util = class_getClassMethod(PeerUtil.class, @selector(instance));
+        IMP getState = imp_implementationWithBlock(^UIApplicationState(id receiver) { return state; });
+        IMP getUtil = imp_implementationWithBlock(^id(id receiver) { return peers; });
+        IMP oldState = method_setImplementation(appState, getState);
+        IMP oldUtil = method_setImplementation(util, getUtil);
+        @try {
+            recorder.connected = NO;
+            [delegate stopPeerWithFetch];
+            XCTAssertTrue(recorder.running);
+            state = UIApplicationStateBackground;
+            [peers networkChanged:NotReachable];
+            [delegate stopPeerWithFetch];
+            [peers networkChanged:ReachableViaWiFi];
+            XCTAssertFalse(recorder.running);
+            recorder.running = YES;
+            [delegate stopPeerWithFetch];
+            XCTAssertFalse(recorder.running);
+        } @finally {
+            method_setImplementation(util, oldUtil);
+            method_setImplementation(appState, oldState);
+            imp_removeBlock(getUtil);
+            imp_removeBlock(getState);
+        }
+    }];
+}
+
+- (void)testOfflineBannerClearsOnRestoreAndPreservesSyncText {
+    TestHotViewController *controller = [TestHotViewController new];
+    UILabel *label = [UILabel new];
+    [controller.view addSubview:label];
+    [controller setValue:label forKey:@"lblAlert"];
+    PeerRestartRecorder *network = [PeerRestartRecorder new];
+    [controller setValue:network forKey:@"reachability"];
+    @try {
+        network.currentReachabilityStatus = NotReachable;
+        [controller showAlert:nil];
+        XCTAssertEqualObjects(label.text, NSLocalizedString(@"tip_network_error", nil));
+        XCTAssertFalse(label.hidden);
+        network.currentReachabilityStatus = ReachableViaWWAN;
+        [controller reachabilityChange:nil];
+        XCTAssertTrue(label.hidden);
+        network.currentReachabilityStatus = NotReachable;
+        [controller showAlert:@"syncing"];
+        network.currentReachabilityStatus = ReachableViaWiFi;
+        [controller reachabilityChange:nil];
+        XCTAssertEqualObjects(label.text, @"syncing");
+        XCTAssertFalse(label.hidden);
+    } @finally {
+        [controller setValue:nil forKey:@"reachability"];
+    }
+}
 
 - (void)withWalletDatabase:(void (^)(FMDatabaseQueue *, UserDefaultsUtil *))test {
     BTDatabaseManager *manager = [walletClass(BTDatabaseManager.class) instance];
