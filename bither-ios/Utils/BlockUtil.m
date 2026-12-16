@@ -17,7 +17,6 @@
 
 
 #import "BlockUtil.h"
-#import "NSDictionary+Fromat.h"
 #import "BTBlockChain.h"
 #import "BitherSetting.h"
 #import "BitherApi.h"
@@ -26,19 +25,11 @@
 #import "NetworkUtil.h"
 #import "PeerUtil.h"
 
-
-#define VER  @"ver"
-#define PREV_BLOCK  @"prev_block"
-#define MRKL_ROOT  @"mrkl_root"
-#define TIME  @"time"
-#define BITS  @"bits"
-#define NONCE  @"nonce"
-#define BLOCK_NO  @"block_no"
-#define HEIGHT @"height"
 @interface BlockUtil ()
 
 @property(nonatomic, strong) BTBlockChain *blockChain;
-@property(nonatomic, strong) NSObject *spvRequest;
+// A new set invalidates stale callbacks and tracks the checkpoints tried during this recovery.
+@property(nonatomic, strong) NSMutableSet<NSArray *> *spvRequest;
 
 @end
 
@@ -50,7 +41,8 @@ static BlockUtil *blockUtil;
     @synchronized (self) {
         if (blockUtil == nil) {
             blockUtil = [[self alloc] init];
-
+            [NSNotificationCenter.defaultCenter addObserver:blockUtil selector:@selector(checkInitialHeight:)
+                                                      name:BTPeerManagerCheckSPVHeightNotification object:nil];
         }
     }
     return blockUtil;
@@ -64,49 +56,42 @@ static BlockUtil *blockUtil;
     return self;
 }
 
-+ (BTBlock *)formatBlcok:(NSDictionary *)dict {
-    uint32_t ver = [dict getIntFromDict:VER andDefault:1];
-    NSData *pevBlock = [[[dict getStringFromDict:PREV_BLOCK] hexToData] reverse];
-    NSLog(@"pevBlock : %s", [[NSString hexWithData:pevBlock] UTF8String]);
-    NSData *mrklRoot = [[[dict getStringFromDict:MRKL_ROOT] hexToData] reverse];
-    NSLog(@"mrklRoot : %s", [[NSString hexWithData:mrklRoot] UTF8String]);
-    uint32_t time = [dict getIntFromDict:TIME];
-    uint32_t bits = [dict getIntFromDict:BITS];
-    uint32_t nonce = [dict getIntFromDict:NONCE];
-    int blockNo = [dict getIntFromDict:BLOCK_NO];
-    BTBlock *block = [[BTBlock alloc] initWithVersion:ver prevBlock:pevBlock merkleRoot:mrklRoot timestamp:time target:bits nonce:nonce height:blockNo];
-    return block;
+static NSData *headerHash(id value) {
+    if (![value isKindOfClass:NSString.class] || [value length] != 64) return nil;
+    NSData *data = [value hexToData];
+    return data.length == 32 ? data.reverse : nil;
+}
 
++ (BTBlock *)blockFromResponse:(NSDictionary *)dict source:(SPVBlockSource)source {
+    if (![dict isKindOfClass:NSDictionary.class]) return nil;
+    BOOL mempool = source == SPVBlockSourceMempool;
+    NSData *prev = headerHash(dict[mempool ? @"previousblockhash" : @"prev_block"]);
+    NSData *root = headerHash(dict[mempool ? @"merkle_root" : @"mrkl_root"]);
+    if (!prev || !root) return nil;
+    NSString *heightKey = source == SPVBlockSourceBither ? @"block_no" : @"height";
+    NSString *versionKey = mempool ? @"version" : @"ver";
+    NSString *timeKey = mempool ? @"timestamp" : @"time";
+    for (NSString *key in @[heightKey, versionKey, timeKey, @"bits", @"nonce"]) {
+        NSNumber *value = dict[key];
+        if (![value isKindOfClass:NSNumber.class] || ![value isEqual:@(value.unsignedIntValue)]) return nil;
+    }
+
+    uint32_t height = [dict[heightKey] unsignedIntValue];
+    BTBlock *block = [[BTBlock alloc] initWithVersion:[dict[versionKey] unsignedIntValue] prevBlock:prev
+            merkleRoot:root timestamp:[dict[timeKey] unsignedIntValue] target:[dict[@"bits"] unsignedIntValue]
+            nonce:[dict[@"nonce"] unsignedIntValue] height:height];
+    id hash = dict[mempool ? @"id" : @"hash"];
+    if ((mempool || hash) && ![block.blockHash isEqual:headerHash(hash)]) return nil;
+    return [BTBlockChain isValidSPVBlock:block] ? block : nil;
+}
+
++ (BTBlock *)formatBlcok:(NSDictionary *)dict {
+    return [self blockFromResponse:dict source:SPVBlockSourceBither];
 }
 
 + (BTBlock *)formatBlcokChainBlock:(NSDictionary *)dict {
-    uint32_t ver = [dict getIntFromDict:VER andDefault:1];
-    NSData *pevBlock = [[[dict getStringFromDict:PREV_BLOCK] hexToData] reverse];
-    NSLog(@"pevBlock : %s", [[NSString hexWithData:pevBlock] UTF8String]);
-    NSData *mrklRoot = [[[dict getStringFromDict:MRKL_ROOT] hexToData] reverse];
-    NSLog(@"mrklRoot : %s", [[NSString hexWithData:mrklRoot] UTF8String]);
-    uint32_t time = [dict getIntFromDict:TIME];
-    uint32_t bits = [dict getIntFromDict:BITS];
-    uint32_t nonce = [dict getIntFromDict:NONCE];
-    int blockNo = [dict getIntFromDict:HEIGHT];
-    BTBlock *block = [[BTBlock alloc] initWithVersion:ver prevBlock:pevBlock merkleRoot:mrklRoot timestamp:time target:bits nonce:nonce height:blockNo];
-    return block;
+    return [self blockFromResponse:dict source:SPVBlockSourceBlockchain];
 }
-
-+ (BTBlock *)formatBtcComBlock:(NSDictionary *)dict {
-    uint32_t ver = [dict getIntFromDict:@"version" andDefault:1];
-    NSData *pevBlock = [[[dict getStringFromDict:@"prev_block_hash"] hexToData] reverse];
-    NSLog(@"pevBlock : %s", [[NSString hexWithData:pevBlock] UTF8String]);
-    NSData *mrklRoot = [[[dict getStringFromDict:MRKL_ROOT] hexToData] reverse];
-    NSLog(@"mrklRoot : %s", [[NSString hexWithData:mrklRoot] UTF8String]);
-    uint32_t time = [dict getIntFromDict:@"timestamp"];
-    uint32_t bits = [dict getIntFromDict:BITS];
-    uint32_t nonce = [dict getIntFromDict:NONCE];
-    int blockNo = [dict getIntFromDict:HEIGHT];
-    BTBlock *block = [[BTBlock alloc] initWithVersion:ver prevBlock:pevBlock merkleRoot:mrklRoot timestamp:time target:bits nonce:nonce height:blockNo];
-    return block;
-}
-
 
 - (void)syncSpvBlock {
     [self syncSpvBlockAfterPeerReset:NO];
@@ -121,61 +106,127 @@ static BlockUtil *blockUtil;
         if ([self.delegate respondsToSelector:@selector(success)]) [self.delegate success];
         return;
     }
-#if BITCOIN_TESTNET
-    reset = NO; // The testnet seed request uses HTTP and is independent of peer selection.
-#endif
-    if (self.spvRequest && !reset) return;
-    NSObject *request = [NSObject new];
+    // Changing P2P nodes only invalidates a pending proof of an existing wallet.
+    if (self.spvRequest && (!reset || !self.blockChain.lastBlock)) return;
+    NSMutableSet *request = [NSMutableSet set];
     self.spvRequest = request;
-#if BITCOIN_TESTNET
-    [[BitherApi instance] getSpvBlock:^(NSDictionary *dict) {
-        [self finishDownloadingBlock:[BlockUtil formatBlcok:dict]];
-    } andErrorCallBack:^(NSError *error) {
-        [[BitherApi instance] getSpvBlockByBtcCom:^(NSDictionary *dict) {
-            [self finishDownloadingBlock:[BlockUtil formatBtcComBlock:dict]];
-        } andErrorCallBack:^(NSError *error) {
-            [[BitherApi instance] getSpvBlockByBlockChain:^(NSDictionary *dict) {
-                [self finishDownloadingBlock:[BlockUtil formatBlcokChainBlock:dict]];
-            } andErrorCallBack:^(NSError *error) {
-                [self finishDownloadingBlock:nil];
-            }];
-        }];
-    }];
-#else
     // Let the mode-selection screen finish installing its delegate before reporting the result.
     dispatch_async(dispatch_get_main_queue(), ^{
         if (request != self.spvRequest) return;
-        BTBlock *tip = self.blockChain.lastBlock;
-        if (tip && tip.blockNo != BTC_HEADER_CHECKPOINT_HEIGHT) {
-            [self restoreFromTip:tip];
-        } else {
-            [self finishDownloadingBlock:[BTBlock mainnetCheckpoint]];
+        if ([BTSettings instance].getAppMode == COLD) {
+            self.spvRequest = nil;
+            return;
         }
-    });
+#if BITCOIN_TESTNET
+        [self downloadFromSource:SPVBlockSourceBither request:request];
+#else
+        BTBlock *tip = self.blockChain.lastBlock;
+        if (!tip) {
+            [self downloadFromSource:SPVBlockSourceMempool request:request];
+        } else if (self.blockChain.spvCheckpoint && tip.blockNo == self.blockChain.spvCheckpoint.blockNo) {
+            [self finishDownloadingBlock:self.blockChain.spvCheckpoint];
+        } else {
+            [self restoreFromTip:tip checkpoint:self.blockChain.spvCheckpoint source:SPVBlockSourceMempool];
+        }
 #endif
+    });
 }
 
-- (void)restoreFromTip:(BTBlock *)tip {
+- (void)checkInitialHeight:(NSNotification *)notification {
+    [self verifyCheckpoint:notification.userInfo[@"checkpoint"] manager:notification.object source:SPVBlockSourceMempool];
+}
+
+- (BOOL)canVerifyCheckpoint:(BTBlock *)candidate manager:(BTPeerManager *)manager {
+    return candidate && manager.running && manager.pendingHeightCheck == candidate && [BTSettings instance].getAppMode == HOT &&
+            (![[UserDefaultsUtil instance] getSyncBlockOnlyWifi] || [NetworkUtil isEnableWIFI]);
+}
+
+- (void)verifyCheckpoint:(BTBlock *)candidate manager:(BTPeerManager *)manager source:(SPVBlockSource)source {
+    if (![self canVerifyCheckpoint:candidate manager:manager]) return;
+    [[BitherApi instance] getSpvBlockFromSource:source height:candidate.blockNo completion:^(NSDictionary *dict) {
+        if (![self canVerifyCheckpoint:candidate manager:manager]) return;
+        BTBlock *block = [BlockUtil blockFromResponse:dict source:source];
+        BOOL sameHeight = candidate.blockNo == self.blockChain.spvCheckpoint.blockNo;
+        BOOL sameHash = [block.blockHash isEqual:candidate.blockHash];
+        if (block.blockNo == candidate.blockNo && !sameHeight && sameHash) {
+            [manager confirmInitialBlock:candidate forHeightCheck:candidate];
+            return;
+        }
+        if (block.blockNo == candidate.blockNo && sameHeight && !sameHash) {
+            // The replacement must also be on the peer's chain before changing SQLite.
+            block.isMain = YES;
+            [manager verifyRestoredTip:block checkpoint:block completion:^(BOOL verified) {
+                if (![self canVerifyCheckpoint:candidate manager:manager]) return;
+                if (verified) [manager confirmInitialBlock:block forHeightCheck:candidate];
+                else if (source < SPVBlockSourceBlockchain)
+                    [self verifyCheckpoint:candidate manager:manager source:source + 1];
+            }];
+        } else if (source < SPVBlockSourceBlockchain) {
+            [self verifyCheckpoint:candidate manager:manager source:source + 1];
+        }
+    }];
+}
+
+- (void)downloadFromSource:(SPVBlockSource)source request:(NSMutableSet *)request {
+    [[BitherApi instance] getSpvBlockFromSource:source height:0 completion:^(NSDictionary *dict) {
+        if (request != self.spvRequest) return;
+        if ([BTSettings instance].getAppMode == COLD) {
+            self.spvRequest = nil;
+            return;
+        }
+        BTBlock *block = [BlockUtil blockFromResponse:dict source:source];
+#if !BITCOIN_TESTNET
+        BTBlock *tip = self.blockChain.lastBlock;
+        if (block && tip) {
+            NSArray *key = @[@(block.blockNo), block.blockHash];
+            if (![request containsObject:key]) {
+                [request addObject:key];
+                [self restoreFromTip:tip checkpoint:block source:source];
+                return;
+            }
+            block = nil;
+        }
+#endif
+        if (!block && source < SPVBlockSourceBlockchain) {
+            [self downloadFromSource:source + 1 request:request];
+        } else {
+            [self finishDownloadingBlock:block];
+        }
+    }];
+}
+
+- (void)restoreFromTip:(BTBlock *)tip checkpoint:(BTBlock *)checkpoint source:(SPVBlockSource)source {
     if ([BTSettings instance].getAppMode != HOT ||
         ([[UserDefaultsUtil instance] getSyncBlockOnlyWifi] && ![NetworkUtil isEnableWIFI])) {
         [self finishSPVInitialization:NO];
         return;
     }
+    if (!checkpoint) {
+        // A backup without its checkpoint must prove its existing tip against a fresh API boundary.
+        [[UserDefaultsUtil instance] setDownloadSpvFinish:NO];
+        [self downloadFromSource:source request:self.spvRequest];
+        return;
+    }
     uint32_t height = tip.blockNo;
     NSData *hash = tip.blockHash;
-    NSObject *request = self.spvRequest;
-    [[BTPeerManager instance] verifyRestoredTip:tip completion:^(BOOL verified) {
+    NSMutableSet *request = self.spvRequest;
+    [[BTPeerManager instance] verifyRestoredTip:tip checkpoint:checkpoint completion:^(BOOL verified) {
         if (request != self.spvRequest) return;
         if ([BTSettings instance].getAppMode != HOT) {
             self.spvRequest = nil;
             return;
         }
-        BTBlock *stored = verified ? [[BTBlockProvider instance] getLastBlock] : nil;
+        BTBlock *stored = [[BTBlockProvider instance] getLastBlock];
         BTBlock *current = self.blockChain.lastBlock;
-        BOOL ready = stored.isMain && stored.blockNo == height && current.blockNo == height &&
+        BOOL unchanged = stored.isMain && stored.blockNo == height && current.blockNo == height &&
                 [current.blockHash isEqual:hash] && [stored.blockHash isEqual:hash] &&
                 [stored.toDataWithHash.SHA256_2 isEqual:hash];
-        [self finishSPVInitialization:ready];
+        if (!verified && unchanged && !self.blockChain.spvCheckpoint && source < SPVBlockSourceBlockchain) {
+            [self restoreFromTip:tip checkpoint:nil source:source + 1];
+            return;
+        }
+        // Persist the candidate only after a peer proves the exact, unchanged SQLite tip.
+        [self finishSPVInitialization:verified && unchanged && [self.blockChain useSPVCheckpoint:checkpoint]];
     }];
 }
 
@@ -195,7 +246,15 @@ static BlockUtil *blockUtil;
 }
 
 - (BOOL)syncSpvFinish {
-    return [[UserDefaultsUtil instance] getDownloadSpvFinish] && self.blockChain.lastBlock != nil;
+    if (![[UserDefaultsUtil instance] getDownloadSpvFinish] || !self.blockChain.lastBlock) return NO;
+#if !BITCOIN_TESTNET
+    // Previously initialized wallets may predate the separate checkpoint record.
+    if (!self.blockChain.spvCheckpoint) {
+        BTBlock *boundary = [[BTBlockProvider instance] getSPVBlockForHeight:self.blockChain.lastBlock.blockNo];
+        return [self.blockChain useSPVCheckpoint:boundary];
+    }
+#endif
+    return YES;
 }
 
 @end

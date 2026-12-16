@@ -20,6 +20,7 @@
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import "BlockUtil.h"
+#import "BitherApi.h"
 #import "PeerUtil.h"
 #import "BTBlockChain.h"
 #import "BTBlockProvider.h"
@@ -35,13 +36,28 @@ static Class walletClass(Class cls) {
 
 @interface BlockUtil (SPVTests)
 - (void)finishDownloadingBlock:(BTBlock *)block;
+- (void)checkInitialHeight:(NSNotification *)notification;
+@end
+
+@interface BitherApi (SPVTests)
+- (void)getSPVJSON:(NSString *)url completion:(void (^)(id json))completion;
 @end
 
 @interface PeerRestartRecorder : NSObject
 @property(strong) NSMutableArray *events;
+@property BOOL running;
+@property(strong) BTBlock *confirmed;
+@property(strong) BTBlock *pendingHeightCheck;
+@property(copy) void (^verify)(BOOL);
 @end
 
 @implementation PeerRestartRecorder
+- (void)confirmInitialBlock:(BTBlock *)block forHeightCheck:(BTBlock *)candidate {
+    if (candidate == self.pendingHeightCheck) self.confirmed = block;
+}
+- (void)verifyRestoredTip:(BTBlock *)tip checkpoint:(BTBlock *)checkpoint completion:(void (^)(BOOL))completion {
+    self.verify = completion;
+}
 - (void)clearPeers { [self.events addObject:@"clear"]; }
 - (void)start { [self.events addObject:@"start"]; }
 - (void)startPeer { [self.events addObject:@"resume"]; }
@@ -50,6 +66,8 @@ static Class walletClass(Class cls) {
 @interface BlockUtilTest : XCTestCase <DowloadSpvDelegate>
 @property NSUInteger successes;
 @property NSUInteger failures;
+@property(copy) NSArray *responses;
+@property(strong) NSMutableArray *requests;
 @end
 
 @implementation BlockUtilTest
@@ -62,6 +80,7 @@ static Class walletClass(Class cls) {
     FMDatabaseQueue *queue = [FMDatabaseQueue databaseQueueWithPath:@":memory:"];
     [queue inDatabase:^(FMDatabase *db) {
         XCTAssertTrue([db executeUpdate:[manager valueForKey:@"blocksSql"]]);
+        XCTAssertTrue([db executeUpdate:[manager valueForKey:@"txsSql"]]);
     }];
 
     // Use the real chain and provider against an isolated database on this test thread.
@@ -74,15 +93,139 @@ static Class walletClass(Class cls) {
     });
     UserDefaultsUtil *defaults = [UserDefaultsUtil instance];
     BOOL previousFlag = defaults.getDownloadSpvFinish;
+    NSString *key = @"bitheri.mainnet.spvCheckpoint.v1";
+    NSData *previousCheckpoint = [NSUserDefaults.standardUserDefaults dataForKey:key];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
+    self.requests = [NSMutableArray array];
+    Method request = class_getInstanceMethod(BitherApi.class, @selector(getSPVJSON:completion:));
+    IMP stub = imp_implementationWithBlock(^(id receiver, NSString *url, void (^reply)(id)) {
+        NSUInteger index = self.requests.count;
+        [self.requests addObject:url];
+        id response = index < self.responses.count ? self.responses[index] : nil;
+        reply(response == NSNull.null ? nil : response);
+    });
+    IMP originalRequest = method_setImplementation(request, stub);
     method_setImplementation(method, isolated);
     @try {
         test(queue, defaults);
     } @finally {
+        method_setImplementation(request, originalRequest);
+        imp_removeBlock(stub);
+        [NSUserDefaults.standardUserDefaults setObject:previousCheckpoint forKey:key];
         method_setImplementation(method, original);
         imp_removeBlock(isolated);
         [defaults setDownloadSpvFinish:previousFlag];
         [queue close];
     }
+}
+
+- (NSDictionary *)mempoolBlock:(BTBlock *)block {
+    return @{@"id": [NSString hexWithData:block.blockHash.reverse], @"height": @(block.blockNo),
+             @"version": @(block.blockVer), @"previousblockhash": [NSString hexWithData:block.blockPrev.reverse],
+             @"merkle_root": [NSString hexWithData:block.blockRoot.reverse], @"timestamp": @(block.blockTime),
+             @"bits": @(block.blockBits), @"nonce": @(block.blockNonce)};
+}
+
+- (BTBlock *)sampleBoundary {
+    BTBlock *block = [BTBlock blockWithMessage:(@"00e0a628f35c793db65a724843b054e894fe3aca2b233df807b901000000000000000000"
+                                               @"07c800182295e6278f4f7478317b213d1b542c2dde120eafe214855d495c94add8f41c6b09170217400abc28").hexToData];
+    block.blockNo = 979776;
+    return block;
+}
+
+- (BTBlock *)earlierBoundary {
+    BTBlock *block = [BTBlock blockWithMessage:(@"0040bf31bfddb3ed4ce890a6cd46f25dfc6c8b324096898e894c01000000000000000000"
+                                               @"a65c6dc9d964e093e833374e7905849eef42f34000bc039f960f9e2d8c4d5edc6012096ba3f00117c42a2697").hexToData];
+    block.blockNo = self.sampleBoundary.blockNo - BLOCK_DIFFICULTY_INTERVAL;
+    return block;
+}
+
+- (void)testSPVSourcesAndRestartAtNewDifficultyBoundary {
+    BTBlock *seed = self.sampleBoundary;
+    NSDictionary *mempool = [self mempoolBlock:seed];
+    NSDictionary *bither = @{@"ver": mempool[@"version"], @"block_no": @979776, @"prev_block": mempool[@"previousblockhash"],
+                             @"mrkl_root": mempool[@"merkle_root"], @"time": mempool[@"timestamp"],
+                             @"bits": mempool[@"bits"], @"nonce": mempool[@"nonce"]};
+    NSMutableDictionary *chainInfo = bither.mutableCopy;
+    chainInfo[@"height"] = @979776;
+    chainInfo[@"hash"] = mempool[@"id"];
+    NSMutableDictionary *bad = mempool.mutableCopy;
+    bad[@"id"] = @"bad";
+    NSArray *urls = @[@"https://mempool.space/api/blocks/tip/height", @"https://mempool.space/api/blocks/979776",
+                      @"https://bc1.bithernet.com/api/v2/block/spv/one", @"https://blockchain.info/latestblock",
+                      @"https://blockchain.info/block-height/979776?format=json"];
+    NSArray *cases = @[
+        @[@979781, @[mempool]],
+        @[@980350, @[bad], bither],
+        @[@980350, @[@{@"height": @(self.earlierBoundary.blockNo)}], @{@"block_no": NSNull.null},
+          @{@"height": @980350}, @{@"blocks": @[@{@"main_chain": @NO}, chainInfo]}]
+    ];
+    for (NSArray *responses in cases) {
+        [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
+            BlockUtil *util = [BlockUtil new];
+            util.delegate = self;
+            [defaults setDownloadSpvFinish:NO];
+            [util setValue:[walletClass(BTBlockChain.class) new] forKey:@"blockChain"];
+            self.responses = responses;
+            [util syncSpvBlock];
+            [util syncSpvBlock];
+            [self drainSPVQueue];
+            XCTAssertEqualObjects(self.requests, [urls subarrayWithRange:NSMakeRange(0, responses.count)]);
+            XCTAssertTrue(util.syncSpvFinish);
+            BTBlockChain *reopened = [walletClass(BTBlockChain.class) new];
+            XCTAssertEqualObjects(reopened.lastBlock.blockHash, seed.blockHash);
+            XCTAssertEqualObjects(reopened.spvCheckpoint.blockHash, seed.blockHash);
+            [util setValue:reopened forKey:@"blockChain"];
+            [defaults setDownloadSpvFinish:NO];
+            [util syncSpvBlock];
+            [self drainSPVQueue];
+            XCTAssertTrue(util.syncSpvFinish);
+            XCTAssertEqual(reopened.getBlockCount, 1);
+            XCTAssertEqual(self.requests.count, responses.count);
+        }];
+    }
+    XCTAssertEqual(self.failures, 0u);
+    XCTAssertEqual(self.successes, 2 * cases.count);
+}
+
+- (void)testNewBoundaryNeedsSixConfirmationsForInitialLookup {
+    [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
+        for (NSNumber *tip in @[@979776, @979780, @979781]) {
+            NSNumber *expected = tip.intValue < 979781 ? @977760 : @979776;
+            [self.requests removeAllObjects];
+            NSDictionary *header = @{@"height": expected};
+            self.responses = @[tip, @[header], @{@"height": tip}, @{@"blocks": @[header]}];
+            for (NSNumber *source in @[@(SPVBlockSourceMempool), @(SPVBlockSourceBlockchain)]) {
+                [[BitherApi instance] getSpvBlockFromSource:source.unsignedIntegerValue height:0 completion:^(NSDictionary *dict) {
+                    XCTAssertEqualObjects(dict[@"height"], expected);
+                }];
+                XCTAssertTrue([self.requests.lastObject containsString:expected.stringValue]);
+            }
+            XCTAssertEqual(self.requests.count, 4u);
+        }
+    }];
+}
+
+- (void)testAllSPVSourcesFailAndRetry {
+    [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
+        BlockUtil *util = [BlockUtil new];
+        BTBlockChain *chain = [walletClass(BTBlockChain.class) new];
+        [util setValue:chain forKey:@"blockChain"];
+        util.delegate = self;
+        [defaults setDownloadSpvFinish:NO];
+        self.responses = @[NSNull.null, @[], @{@"height": @980350}, @{@"blocks": @[]}];
+        [util syncSpvBlock];
+        [self drainSPVQueue];
+        XCTAssertEqual(self.failures, 1u);
+        XCTAssertEqual(chain.getBlockCount, 0);
+        XCTAssertFalse(defaults.getDownloadSpvFinish);
+        [self.requests removeAllObjects];
+        self.responses = @[@(self.sampleBoundary.blockNo + 5), @[[self mempoolBlock:self.sampleBoundary]]];
+        [util syncSpvBlock];
+        [self drainSPVQueue];
+        XCTAssertTrue(util.syncSpvFinish);
+        XCTAssertEqual(self.successes, 1u);
+    }];
 }
 
 - (void)testCheckpointMustBeVerifiedAndCommittedBeforeCompletion {
@@ -94,7 +237,7 @@ static Class walletClass(Class cls) {
         [defaults setDownloadSpvFinish:YES]; // Older builds could leave a flag with an empty database.
         XCTAssertFalse(util.syncSpvFinish);
 
-        BTBlock *seed = [BTBlock mainnetCheckpoint];
+        BTBlock *seed = self.earlierBoundary;
         NSMutableData *wire = [seed.toDataWithHash mutableCopy];
         ((uint8_t *)wire.mutableBytes)[79] ^= 1;
         BTBlock *wrong = [BTBlock blockWithMessage:wire];
@@ -104,8 +247,8 @@ static Class walletClass(Class cls) {
         XCTAssertEqual(self.failures, 1u);
         [wrong setValue:seed.blockHash forKey:@"blockHash"];
         XCTAssertFalse([chain addSPVBlock:wrong]); // A supplied hash cannot override the serialized header.
-        BTBlock *misplaced = [BTBlock mainnetCheckpoint];
-        misplaced.blockNo += BLOCK_DIFFICULTY_INTERVAL;
+        BTBlock *misplaced = self.earlierBoundary;
+        misplaced.blockNo++;
         XCTAssertFalse([chain addSPVBlock:misplaced]);
         XCTAssertNil(chain.lastBlock);
         XCTAssertEqual(chain.getBlockCount, 0);
@@ -121,12 +264,12 @@ static Class walletClass(Class cls) {
         XCTAssertNil(chain.lastBlock);
 
         [queue inDatabase:^(FMDatabase *db) { XCTAssertTrue([db executeUpdate:@"drop trigger fail_seed"]); }];
+        self.responses = @[@(seed.blockNo + 5), @[[self mempoolBlock:seed]]];
         [util syncSpvBlock];
-        [self expectationForPredicate:[NSPredicate predicateWithFormat:@"successes == 1"] evaluatedWithObject:self handler:nil];
-        [self waitForExpectationsWithTimeout:3 handler:nil];
+        [self drainSPVQueue];
         XCTAssertTrue(util.syncSpvFinish);
         XCTAssertEqual(self.successes, 1u);
-        XCTAssertEqualObjects(chain.lastBlock.blockHash, BTC_HEADER_CHECKPOINT_HASH);
+        XCTAssertEqualObjects(chain.lastBlock.blockHash, seed.blockHash);
         XCTAssertEqual(chain.getBlockCount, 1);
 
         // Recover if the process exited between the SQLite commit and the preference write.
@@ -154,6 +297,148 @@ static Class walletClass(Class cls) {
     [self waitForExpectationsWithTimeout:3 handler:nil];
 }
 
+- (void)testHeightRepairNeedsTheSameHeaderAndAnUnchangedSingleSeed {
+    [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
+        BTBlockChain *chain = [walletClass(BTBlockChain.class) new];
+        BTBlock *wrong = self.sampleBoundary;
+        wrong.blockNo -= BLOCK_DIFFICULTY_INTERVAL;
+        XCTAssertTrue([chain addSPVBlock:wrong]);
+        BTBlock *other = self.earlierBoundary;
+        other.blockNo = self.sampleBoundary.blockNo;
+        XCTAssertFalse([chain correctInitialBlock:other]);
+        PeerRestartRecorder *manager = [PeerRestartRecorder new];
+        manager.running = YES;
+        BTBlock *candidate = self.sampleBoundary;
+        manager.pendingHeightCheck = candidate;
+        NSNotification *check = [NSNotification notificationWithName:BTPeerManagerCheckSPVHeightNotification
+                object:manager userInfo:@{@"checkpoint": candidate}];
+        BOOL wifi = defaults.getSyncBlockOnlyWifi;
+        AppMode mode = [BTSettings instance].getAppMode;
+        [defaults setSyncBlockOnlyWifi:NO];
+        [[BTSettings instance] setAppMode:HOT];
+        @try {
+            BlockUtil *util = [BlockUtil new];
+            [util setValue:chain forKey:@"blockChain"];
+            NSMutableDictionary *incorrect = [self mempoolBlock:self.earlierBoundary].mutableCopy;
+            incorrect[@"height"] = @(candidate.blockNo);
+            self.responses = @[@[incorrect]];
+            [util checkInitialHeight:check];
+            XCTAssertNil(manager.confirmed);
+            XCTAssertEqual(self.requests.count, 3u);
+            [self.requests removeAllObjects];
+            NSDictionary *m = [self mempoolBlock:candidate];
+            self.responses = @[NSNull.null, @{@"block_no": m[@"height"], @"prev_block": m[@"previousblockhash"],
+                @"mrkl_root": m[@"merkle_root"], @"ver": m[@"version"], @"time": m[@"timestamp"],
+                @"bits": m[@"bits"], @"nonce": m[@"nonce"]}];
+            [util checkInitialHeight:check];
+            XCTAssertEqual(manager.confirmed, candidate);
+            XCTAssertTrue([chain correctInitialBlock:manager.confirmed]);
+            BTBlockChain *reopened = [walletClass(BTBlockChain.class) new];
+            XCTAssertEqual(reopened.spvCheckpoint.blockNo, candidate.blockNo);
+            XCTAssertEqual(reopened.lastBlock.blockNo, candidate.blockNo);
+            XCTAssertEqualObjects(reopened.lastBlock.blockHash, wrong.blockHash);
+            [[walletClass(BTBlockProvider.class) instance] addBlock:self.earlierBoundary];
+            XCTAssertFalse([reopened correctInitialBlock:wrong]);
+            XCTAssertEqual(reopened.getBlockCount, 2);
+        } @finally {
+            [defaults setSyncBlockOnlyWifi:wifi];
+            [[BTSettings instance] setAppMode:mode];
+            if (mode == NoChoose) [NSUserDefaults.standardUserDefaults removeObjectForKey:@"app_mode"];
+        }
+    }];
+}
+
+- (void)testHeaderOffByOneNeedsPeerProofBeforeReplacingTheOnlyBlock {
+    [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
+        BTBlock *boundary = self.earlierBoundary;
+        BTBlock *wrong = [BTBlock blockWithMessage:(@"00e0612bcc45f3139f1d66c4581387c98d8e7f218b9eb49e184101000000000000000000"
+                @"1e43326b22ada439afa59d595f75c5e76a1043fb4c3a9f581b23e740f4fca35f4a16096ba3f00117dc1d2d22").hexToData];
+        wrong.blockNo = boundary.blockNo;
+        BTBlockChain *chain = [walletClass(BTBlockChain.class) new];
+        XCTAssertTrue([chain addSPVBlock:wrong]);
+        BlockUtil *util = [BlockUtil new];
+        [util setValue:chain forKey:@"blockChain"];
+        PeerRestartRecorder *manager = [PeerRestartRecorder new];
+        manager.running = YES;
+        manager.pendingHeightCheck = wrong;
+        NSNotification *check = [NSNotification notificationWithName:BTPeerManagerCheckSPVHeightNotification
+                object:manager userInfo:@{@"checkpoint": wrong}];
+        BOOL wifi = defaults.getSyncBlockOnlyWifi;
+        AppMode mode = [BTSettings instance].getAppMode;
+        [defaults setSyncBlockOnlyWifi:NO];
+        [[BTSettings instance] setAppMode:HOT];
+        @try {
+            NSDictionary *m = [self mempoolBlock:boundary];
+            NSDictionary *backup = @{@"block_no": m[@"height"], @"prev_block": m[@"previousblockhash"],
+                @"mrkl_root": m[@"merkle_root"], @"ver": m[@"version"], @"time": m[@"timestamp"],
+                @"bits": m[@"bits"], @"nonce": m[@"nonce"]};
+            self.responses = @[@[[self mempoolBlock:wrong]], backup, @{@"blocks": @[@{
+                @"height": m[@"height"], @"prev_block": m[@"previousblockhash"], @"mrkl_root": m[@"merkle_root"],
+                @"ver": m[@"version"], @"time": m[@"timestamp"], @"bits": m[@"bits"], @"nonce": m[@"nonce"]}]}];
+            [util checkInitialHeight:check];
+            XCTAssertEqual(self.requests.count, 2u);
+            XCTAssertNotNil(manager.verify);
+            if (manager.verify) manager.verify(NO);
+            XCTAssertEqual(self.requests.count, 3u);
+            XCTAssertNil(manager.confirmed);
+            XCTAssertEqualObjects(chain.lastBlock.blockHash, wrong.blockHash);
+            manager.pendingHeightCheck = nil;
+            if (manager.verify) manager.verify(YES);
+            XCTAssertNil(manager.confirmed);
+            manager.pendingHeightCheck = wrong;
+            if (manager.verify) manager.verify(YES);
+            XCTAssertEqualObjects(manager.confirmed.blockHash, boundary.blockHash);
+            [queue inDatabase:^(FMDatabase *db) {
+                XCTAssertTrue(([db executeUpdate:@"insert into txs(tx_hash,block_no) values ('confirmed',?)", @(wrong.blockNo)]));
+            }];
+            XCTAssertFalse([chain correctInitialBlock:manager.confirmed]);
+            XCTAssertEqualObjects(chain.lastBlock.blockHash, wrong.blockHash);
+            [queue inDatabase:^(FMDatabase *db) {
+                XCTAssertTrue([db executeUpdate:@"delete from txs where tx_hash='confirmed'"]);
+            }];
+            XCTAssertTrue([chain correctInitialBlock:manager.confirmed]);
+            BTBlockChain *reopened = [walletClass(BTBlockChain.class) new];
+            XCTAssertEqualObjects(reopened.spvCheckpoint.blockHash, boundary.blockHash);
+            XCTAssertEqualObjects(reopened.lastBlock.toDataWithHash, boundary.toDataWithHash);
+            XCTAssertEqual(reopened.getBlockCount, 1);
+            XCTAssertEqual([reopened relayedBlockHeadersForMainChain:@[wrong]], 1);
+            XCTAssertEqual(reopened.lastBlock.blockNo, boundary.blockNo + 1);
+        } @finally {
+            manager.verify = nil;
+            [defaults setSyncBlockOnlyWifi:wifi];
+            [[BTSettings instance] setAppMode:mode];
+            if (mode == NoChoose) [NSUserDefaults.standardUserDefaults removeObjectForKey:@"app_mode"];
+        }
+    }];
+}
+
+- (void)testChoosingColdDuringTipLookupStopsBeforeBlockRequest {
+    AppMode mode = [BTSettings instance].getAppMode;
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"app_mode"];
+    Method fetch = class_getInstanceMethod(BitherApi.class, @selector(getSPVJSON:completion:));
+    __block NSUInteger calls = 0;
+    IMP stub = imp_implementationWithBlock(^(id receiver, NSString *url, void (^reply)(id)) {
+        calls++;
+        [[BTSettings instance] setAppMode:COLD];
+        reply(@979777);
+    });
+    IMP original = method_setImplementation(fetch, stub);
+    @try {
+        __block BOOL finished = NO;
+        [[BitherApi instance] getSpvBlockFromSource:SPVBlockSourceMempool height:0 completion:^(NSDictionary *dict) {
+            XCTAssertNil(dict);
+            finished = YES;
+        }];
+        XCTAssertTrue(finished);
+        XCTAssertEqual(calls, 1u);
+    } @finally {
+        method_setImplementation(fetch, original);
+        imp_removeBlock(stub);
+        [[BTSettings instance] setAppMode:mode];
+        if (mode == NoChoose) [NSUserDefaults.standardUserDefaults removeObjectForKey:@"app_mode"];
+    }
+}
+
 - (void)testManualResetResumesAfterCheckpointCommitWithoutDelegate {
     BlockUtil *util = [BlockUtil new];
     PeerUtil *peers = [PeerUtil new];
@@ -173,6 +458,7 @@ static Class walletClass(Class cls) {
         [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
             BTBlockChain *chain = [walletClass(BTBlockChain.class) new];
             [util setValue:chain forKey:@"blockChain"];
+            self.responses = @[@(self.sampleBoundary.blockNo + 5), @[[self mempoolBlock:self.sampleBoundary]]];
             for (int i = 0; i < 2; i++) {
                 [defaults setDownloadSpvFinish:NO];
                 [peers clearPeerAndRestart];
@@ -180,7 +466,7 @@ static Class walletClass(Class cls) {
                 [self drainSPVQueue];
                 XCTAssertTrue(util.syncSpvFinish);
                 XCTAssertEqual(chain.getBlockCount, 1);
-                XCTAssertEqualObjects(chain.lastBlock.blockHash, BTC_HEADER_CHECKPOINT_HASH);
+                XCTAssertEqualObjects(chain.lastBlock.blockHash, self.sampleBoundary.blockHash);
             }
             [peers clearPeerAndRestart];
             XCTAssertEqualObjects(recorder.events, (@[@"clear", @"resume", @"clear", @"resume", @"clear", @"start"]));
@@ -196,12 +482,37 @@ static Class walletClass(Class cls) {
     }
 }
 
+- (void)testLegacyWalletReusesItsSQLiteBoundaryWithoutAnAPIRequest {
+    [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
+        BTBlock *seed = self.sampleBoundary;
+        seed.isMain = YES;
+        [[walletClass(BTBlockProvider.class) instance] addBlock:seed];
+        BTBlock *next = [BTBlock blockWithMessage:(@"00c018202483cb1791d39852419134a112740c0c798d20ef67c000000000000000000000"
+                                                  @"ff485d02f0ee946ab948aea67e0d1942867f5ee01457c8bd8712b3ac6d92e1c46ff51c6b09170217a8e28a03").hexToData];
+        next.isMain = YES;
+        next.blockNo = seed.blockNo + 1;
+        [[walletClass(BTBlockProvider.class) instance] addBlock:next];
+        BTBlockChain *chain = [walletClass(BTBlockChain.class) new];
+        XCTAssertNil(chain.spvCheckpoint);
+        BlockUtil *util = [BlockUtil new];
+        [util setValue:chain forKey:@"blockChain"];
+        util.delegate = self;
+        [defaults setDownloadSpvFinish:YES];
+        [util syncSpvBlock];
+        [self drainSPVQueue];
+        XCTAssertEqualObjects(chain.spvCheckpoint.blockHash, seed.blockHash);
+        XCTAssertEqualObjects(chain.lastBlock.blockHash, next.blockHash);
+        XCTAssertEqual(self.requests.count, 0u);
+        XCTAssertEqual(self.successes, 1u);
+    }];
+}
+
 - (void)testRestoredDatabaseWaitsForProofOfItsPersistedTip {
     BlockUtil *util = [BlockUtil new];
     [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
         BTBlock *tip = [BTBlock blockWithMessage:(@"00e0612bcc45f3139f1d66c4581387c98d8e7f218b9eb49e184101000000000000000000"
                                                   @"1e43326b22ada439afa59d595f75c5e76a1043fb4c3a9f581b23e740f4fca35f4a16096ba3f00117dc1d2d22").hexToData];
-        tip.blockNo = BTC_HEADER_CHECKPOINT_HEIGHT + 1;
+        tip.blockNo = self.earlierBoundary.blockNo + 1;
         tip.isMain = YES;
         [[walletClass(BTBlockProvider.class) instance] addBlock:tip];
         // Cross the normal pruning threshold. Merely opening or rejecting this backup must preserve its rows.
@@ -220,9 +531,20 @@ static Class walletClass(Class cls) {
         [defaults setSyncBlockOnlyWifi:NO];
         [[BTSettings instance] setAppMode:HOT];
 
+        NSArray *page = @[[self mempoolBlock:self.sampleBoundary]];
+        NSMutableDictionary *wrong = [self mempoolBlock:tip].mutableCopy;
+        wrong[@"height"] = @(self.earlierBoundary.blockNo);
+        NSDictionary *m = page.firstObject;
+        NSDictionary *backup = @{@"block_no": m[@"height"], @"prev_block": m[@"previousblockhash"],
+            @"mrkl_root": m[@"merkle_root"], @"ver": m[@"version"], @"time": m[@"timestamp"],
+            @"bits": m[@"bits"], @"nonce": m[@"nonce"]};
+        self.responses = @[@980350, page, @980350, page, backup, NSNull.null,
+                           @980350, page, @977765, @[wrong], backup];
+        __block BTBlock *candidate = nil;
         __block void (^reply)(BOOL) = nil;
-        Method method = class_getInstanceMethod(walletClass(BTPeerManager.class), @selector(verifyRestoredTip:completion:));
-        IMP verify = imp_implementationWithBlock(^(id manager, BTBlock *requested, void (^completion)(BOOL)) {
+        Method method = class_getInstanceMethod(walletClass(BTPeerManager.class), @selector(verifyRestoredTip:checkpoint:completion:));
+        IMP verify = imp_implementationWithBlock(^(id manager, BTBlock *requested, BTBlock *checkpoint, void (^completion)(BOOL)) {
+            candidate = checkpoint;
             XCTAssertEqualObjects(requested.blockHash, tip.blockHash);
             reply = [completion copy];
         });
@@ -243,19 +565,40 @@ static Class walletClass(Class cls) {
                 }
                 XCTAssertNotNil(reply);
                 XCTAssertFalse(util.syncSpvFinish);
+                XCTAssertNil(chain.spvCheckpoint);
+                XCTAssertNil([NSUserDefaults.standardUserDefaults dataForKey:@"bitheri.mainnet.spvCheckpoint.v1"]);
                 XCTAssertEqual(chain.getBlockCount, 5001);
-                XCTAssertNil([chain getBlock:BTC_HEADER_CHECKPOINT_HASH]);
+                XCTAssertNil([chain getBlock:self.sampleBoundary.blockHash]);
                 if (attempt == 1) {
                     [queue inDatabase:^(FMDatabase *db) { XCTAssertTrue(([db executeUpdate:@"update blocks set block_no=block_no+1 where block_no=?", @(tip.blockNo)])); }];
                 }
+                if (attempt == 2) {
+                    // A valid header at the wrong boundary passes the API checks but fails peer verification.
+                    XCTAssertEqualObjects(candidate.blockHash, tip.blockHash);
+                    void (^reject)(BOOL) = reply;
+                    reply = nil;
+                    if (reject) reject(NO);
+                    XCTAssertNotNil(reply);
+                    XCTAssertTrue([self.requests.lastObject containsString:@"bithernet"]);
+                    XCTAssertNil(chain.spvCheckpoint);
+                    XCTAssertEqual(self.failures, 2u);
+                }
+                XCTAssertEqualObjects(candidate.blockHash, self.sampleBoundary.blockHash);
                 if (reply) reply(attempt != 0);
                 reply = nil;
+                if (attempt == 0) {
+                    // Bither repeated the rejected header. Go straight to the last provider.
+                    XCTAssertEqual(self.requests.count, 6u);
+                    XCTAssertTrue([self.requests.lastObject containsString:@"blockchain.info"]);
+                    XCTAssertEqual(self.failures, 1u);
+                }
                 if (attempt == 1) {
                     XCTAssertFalse(defaults.getDownloadSpvFinish);
                     [queue inDatabase:^(FMDatabase *db) { XCTAssertTrue(([db executeUpdate:@"update blocks set block_no=block_no-1 where block_no=?", @(tip.blockNo + 1)])); }];
                 }
             }
             XCTAssertTrue(util.syncSpvFinish);
+            XCTAssertEqualObjects(chain.spvCheckpoint.blockHash, self.sampleBoundary.blockHash);
             XCTAssertEqual(chain.getBlockCount, 5001);
             XCTAssertEqual(self.successes, 1u);
             XCTAssertEqual(self.failures, 2u);

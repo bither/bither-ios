@@ -22,18 +22,20 @@
 #import "BTTx.h"
 #import "SplitCoinUtil.h"
 
-///@description   API
+// Ordered by preference for an empty SPV database.
+typedef NS_ENUM(NSUInteger, SPVBlockSource) {
+    SPVBlockSourceMempool,
+    SPVBlockSourceBither,
+    SPVBlockSourceBlockchain
+};
+
 @interface BitherApi : BaseApi {
     int version;
 }
 
 + (BitherApi *)instance;
 
-- (void)getSpvBlock:(DictResponseBlock)callback andErrorCallBack:(ErrorHandler)errorCallback;
-
-- (void)getSpvBlockByBlockChain:(DictResponseBlock)callback andErrorCallBack:(ErrorHandler)errorCallback;
-
-- (void)getSpvBlockByBtcCom:(DictResponseBlock)callback andErrorCallBack:(ErrorHandler)errorCallback;
+- (void)getSpvBlockFromSource:(SPVBlockSource)source height:(uint32_t)height completion:(DictResponseBlock)callback;
 
 - (void)getInSignaturesApi:(NSString *)address fromBlock:(int)blockNo callback:(IdResponseBlock)callback andErrorCallBack:(ErrorHandler)errorCallback;
 //blockchain-api

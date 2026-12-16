@@ -22,6 +22,7 @@
 #import "AdUtil.h"
 #import "SplitCoinUtil.h"
 #import "BitherEngine.h"
+#import "BTSettings.h"
 
 static BitherApi *piApi;
 #define kImgEn @"img_en"
@@ -44,120 +45,77 @@ static BitherApi *piApi;
     return piApi;
 }
 
-- (void)getSpvBlock:(DictResponseBlock)callback andErrorCallBack:(ErrorHandler)errorCallback {
-    [self  get:BITHER_GET_ONE_SPVBLOCK_API withParams:nil networkType:BitherBC completed:^(MKNetworkOperation *completedOperation) {
-        if (![StringUtil isEmpty:completedOperation.responseString]) {
-            NSLog(@"spv: %s", [completedOperation.responseString UTF8String]);
-            NSDictionary *dict = [completedOperation responseJSON];
-            if (callback) {
-                callback(dict);
-            }
+// These public endpoints need no wallet cookies. A nil result lets BlockUtil try the next source.
+- (void)getSPVJSON:(NSString *)url completion:(void (^)(id json))completion {
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]
+                                                          cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                      timeoutInterval:kMKNetworkKitRequestTimeOutInSeconds];
+    request.HTTPShouldHandleCookies = NO;
+    [[NSURLSession.sharedSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        id json = nil;
+        if (!error && data.length && [response isKindOfClass:NSHTTPURLResponse.class] &&
+            [(NSHTTPURLResponse *)response statusCode] == 200 && [response.URL.scheme isEqual:@"https"]) {
+            // mempool.space returns the tip height as a plain decimal number.
+            json = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingFragmentsAllowed error:nil];
         }
-    } andErrorCallback:^(NSError *error) {
-        if (errorCallback) {
-            errorCallback(error);
-        }
-    }];
-    
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(json); });
+    }] resume];
 }
 
--(void)getSpvBlockByBlockChain:(DictResponseBlock)callback andErrorCallBack:(ErrorHandler)errorCallback {
-    [self execGetBlockChain:BLOCKCHAIN_INFO_GET_LASTST_BLOCK withParams:nil networkType:BlockChain completed:^(MKNetworkOperation *completedOperation) {
-        if (![StringUtil isEmpty:completedOperation.responseString]) {
-            NSDictionary *dict = [completedOperation responseJSON];
-            int latestHeight = [[dict objectForKey:@"height"] intValue];
-            int height = 0;
-            if (latestHeight % 2016 !=0){
-                height = latestHeight - (latestHeight%2016);
-            }else {
-                height = latestHeight;
-            }
-            [self execGetBlockChain:[NSString stringWithFormat:BLOCKCHAIN_GET_ONE_SPVBLOCK_API, height] withParams:nil networkType:BlockChain completed:^(MKNetworkOperation *completedOpera) {
-                NSLog(@"blockchain spv: %s", [completedOpera.responseString UTF8String]);
-                NSDictionary *dic = [completedOpera responseJSON];
-                NSDictionary * block = [[dic objectForKey:@"blocks"] objectAtIndex:0];
-                if (callback) {
-                    callback(block);
-                }
-            } andErrorCallback:^(NSError *error) {
-                if (errorCallback) {
-                    errorCallback(error);
-                }
-            } ssl:NO];
-        }
-    } andErrorCallback:^(NSError *error) {
-        if (errorCallback) {
-            errorCallback(error);
-        }
-    } ssl:NO];
-}
+- (void)getSpvBlockFromSource:(SPVBlockSource)source height:(uint32_t)height completion:(DictResponseBlock)callback {
+    if ([BTSettings instance].getAppMode == COLD) {
+        callback(nil);
+        return;
+    }
+    if (source == SPVBlockSourceBither) {
+        [self getSPVJSON:@"https://bc1.bithernet.com/" BITHER_GET_ONE_SPVBLOCK_API completion:^(id json) {
+            callback([json isKindOfClass:NSDictionary.class] ? json : nil);
+        }];
+        return;
+    }
 
--(void)getSpvBlockByBtcCom:(DictResponseBlock)callback andErrorCallBack:(ErrorHandler)errorCallback {
-    [self execGetBlockChain:BTC_COM_GET_LASTST_BLOCK withParams:nil networkType:ChainBtcCom completed:^(MKNetworkOperation *completedOperation) {
-        if (![StringUtil isEmpty:completedOperation.responseString]) {
-            NSDictionary *dict = [completedOperation responseJSON];
-            NSDictionary *data = [self getBtcComData:dict andErrorCallBack:errorCallback];
-            if (!data) {
+    NSString *tipURL, *blockURL;
+    if (source == SPVBlockSourceMempool) {
+        tipURL = @"https://mempool.space/api/blocks/tip/height";
+        blockURL = @"https://mempool.space/api/blocks/%d";
+    } else {
+        tipURL = @"https://blockchain.info/" BLOCKCHAIN_INFO_GET_LASTST_BLOCK;
+        blockURL = @"https://blockchain.info/" BLOCKCHAIN_GET_ONE_SPVBLOCK_API;
+    }
+
+    if (!height) {
+        [self getSPVJSON:tipURL completion:^(id json) {
+            id tip = source == SPVBlockSourceMempool ? json : [json isKindOfClass:NSDictionary.class] ? json[@"height"] : nil;
+            const int confirmations = 6;
+            if (![tip isKindOfClass:NSNumber.class] || ![tip isEqual:@([tip intValue])] ||
+                [tip intValue] < BLOCK_DIFFICULTY_INTERVAL + confirmations - 1) {
+                callback(nil);
                 return;
             }
-            int latestHeight = [[data objectForKey:@"height"] intValue];
-            int height = 0;
-            if (latestHeight % 2016 !=0){
-                height = latestHeight - (latestHeight%2016);
-            }else {
-                height = latestHeight;
+            // The boundary block itself counts as the first confirmation.
+            int confirmedHeight = [tip intValue] - (confirmations - 1);
+            int boundary = confirmedHeight - confirmedHeight % BLOCK_DIFFICULTY_INTERVAL;
+            [self getSpvBlockFromSource:source height:boundary completion:callback];
+        }];
+        return;
+    }
+    [self getSPVJSON:[NSString stringWithFormat:blockURL, (int)height] completion:^(id result) {
+        if (source == SPVBlockSourceBlockchain) {
+            id blocks = [result isKindOfClass:NSDictionary.class] ? result[@"blocks"] : nil;
+            result = nil;
+            if ([blocks isKindOfClass:NSArray.class]) {
+                for (id block in blocks) {
+                    if ([block isKindOfClass:NSDictionary.class] && ![block[@"main_chain"] isEqual:@NO]) {
+                        result = block;
+                        break;
+                    }
+                }
             }
-            [self execGetBlockChain:[NSString stringWithFormat:BTC_COM_GET_ONE_SPVBLOCK_API, height] withParams:nil networkType:ChainBtcCom completed:^(MKNetworkOperation *completedOpera) {
-                NSLog(@"blockchain spv: %s", [completedOpera.responseString UTF8String]);
-                NSDictionary *dic = [completedOpera responseJSON];
-                NSDictionary *block = [self getBtcComData:dic andErrorCallBack:errorCallback];
-                if (!block) {
-                    return;
-                }
-                if (callback) {
-                    callback(block);
-                }
-            } andErrorCallback:^(NSError *error) {
-                if (errorCallback) {
-                    errorCallback(error);
-                }
-            } ssl:NO];
         } else {
-            if (errorCallback) {
-                errorCallback([[NSError alloc] initWithDomain:@"btc com response error" code:400 userInfo:NULL]);
-            }
+            result = [result isKindOfClass:NSArray.class] ? [result firstObject] : nil;
         }
-    } andErrorCallback:^(NSError *error) {
-        if (errorCallback) {
-            errorCallback(error);
-        }
-    } ssl:NO];
-}
-
-- (NSDictionary *)getBtcComData:(NSDictionary *)dict andErrorCallBack:(ErrorHandler)errorCallback {
-    if (!dict) {
-        if (errorCallback) {
-            errorCallback([[NSError alloc] initWithDomain:@"btc com response error" code:400 userInfo:NULL]);
-        }
-        return NULL;
-    }
-    if ([dict[@"err_no"] intValue] != 0) {
-        NSString *errMsg = [dict[@"err_msg"] stringValue];
-        if (errMsg) {
-            errMsg = @"btc com response error";
-        }
-        if (errorCallback) {
-            errorCallback([[NSError alloc] initWithDomain:errMsg code:400 userInfo:NULL]);
-        }
-        return NULL;
-    }
-    NSDictionary *dataDict = dict[@"data"];
-    if (!dataDict) {
-        if (errorCallback) {
-            errorCallback([[NSError alloc] initWithDomain:@"btc com response error" code:400 userInfo:NULL]);
-        }
-    }
-    return dataDict;
+        callback([result isKindOfClass:NSDictionary.class] && [result[@"height"] isEqual:@(height)] ? result : nil);
+    }];
 }
 
 - (void)getInSignaturesApi:(NSString *)address fromBlock:(int)blockNo callback:(IdResponseBlock)callback andErrorCallBack:(ErrorHandler)errorCallback {
