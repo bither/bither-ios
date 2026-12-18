@@ -21,6 +21,40 @@
 
 #import <KSCrash/KSCrashReportStore.h>
 
+#import "BTPeer.h"
+#import "NSMutableData+Bitcoin.h"
+
+@interface BTPeer (MessageTests)
+- (void)acceptMessage:(NSData *)message type:(NSString *)type;
+@end
+
+@interface MessageLifetimePeer : BTPeer
+@property (nonatomic, weak) NSObject *temporary, *readTemporary;
+@property (nonatomic) NSUInteger framesRead, received, expected, peakQueued;
+@property (nonatomic) BOOL retainedPrevious, outOfOrder;
+@end
+
+@implementation MessageLifetimePeer
+- (void)acceptMessage:(NSData *)message type:(NSString *)type {
+    if (self.readTemporary) self.retainedPrevious = YES;
+    NSObject *__autoreleasing temporary = [NSObject new];
+    self.readTemporary = temporary;
+    self.framesRead++;
+    self.peakQueued = MAX(self.peakQueued, self.framesRead - self.received);
+    [super acceptMessage:message type:type];
+}
+
+- (void)acceptTxMessage:(NSData *)message {
+    if (self.temporary) self.retainedPrevious = YES;
+    NSObject *__autoreleasing temporary = [NSObject new];
+    self.temporary = temporary;
+    uint32_t sequence;
+    [message getBytes:&sequence length:sizeof(sequence)];
+    if (sequence != self.received) self.outOfOrder = YES;
+    if (++self.received == self.expected) CFRunLoopStop(CFRunLoopGetCurrent());
+}
+@end
+
 @interface KSCrashReportStore (CrashRecoveryTests)
 - (BOOL)prepareCrashState;
 - (void)processPendingReports:(dispatch_block_t)process;
@@ -42,6 +76,59 @@
 {
     // Put teardown code here. This method is called after the invocation of each test method in the class.
     [super tearDown];
+}
+
+- (void)checkPeerWithFrames:(NSUInteger)count bytes:(NSUInteger)bytes limit:(NSUInteger)limit disconnect:(BOOL)stop {
+    XCTestExpectation *done = [self expectationWithDescription:@"peer stream drained"];
+    dispatch_async(dispatch_queue_create("net.bither.peer.test", DISPATCH_QUEUE_SERIAL), ^{
+        @autoreleasepool {
+            NSMutableData *frames = [NSMutableData data];
+            NSMutableData *payload = [NSMutableData dataWithLength:bytes];
+            for (uint32_t i = 0; i < count; i++) {
+                [payload replaceBytesInRange:NSMakeRange(0, sizeof(i)) withBytes:&i];
+                [frames appendMessage:payload type:@"tx"];
+            }
+            MessageLifetimePeer *peer = [MessageLifetimePeer new];
+            peer.expected = count;
+            NSInputStream *stream = [NSInputStream inputStreamWithData:frames];
+            [stream open];
+            [peer setValue:@(BTPeerStatusConnected) forKey:@"status"];
+            [peer setValue:NSRunLoop.currentRunLoop forKey:@"runLoop"];
+            [peer setValue:stream forKey:@"inputStream"];
+            [peer setValue:[NSMutableData data] forKey:@"msgHeader"];
+            [peer setValue:[NSMutableData data] forKey:@"msgPayload"];
+            NSPort *port = [NSMachPort port];
+            [NSRunLoop.currentRunLoop addPort:port forMode:NSDefaultRunLoopMode];
+            // A second notification can arrive before the first batch is processed.
+            [peer stream:stream handleEvent:NSStreamEventHasBytesAvailable];
+            [peer stream:stream handleEvent:NSStreamEventHasBytesAvailable];
+            XCTAssertGreaterThan(peer.framesRead, 0u);
+            if (stop) [peer disconnectPeer];
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 2, false);
+            [NSRunLoop.currentRunLoop removePort:port forMode:NSDefaultRunLoopMode];
+            [stream close];
+            XCTAssertEqual(peer.received, stop ? 0u : count);
+            XCTAssertLessThanOrEqual(peer.peakQueued, limit);
+            XCTAssertFalse(peer.outOfOrder);
+            XCTAssertFalse(peer.retainedPrevious);
+            XCTAssertNil(peer.readTemporary);
+            XCTAssertNil(peer.temporary);
+            [done fulfill];
+        }
+    });
+    [self waitForExpectationsWithTimeout:5 handler:nil];
+}
+
+- (void)testPeerReleasesTemporaryObjectsBetweenMessages {
+    [self checkPeerWithFrames:1000 bytes:1024 limit:16 disconnect:NO];
+}
+
+- (void)testLargePeerMessagesYieldAtByteBudget {
+    [self checkPeerWithFrames:12 bytes:128 * 1024 limit:2 disconnect:NO];
+}
+
+- (void)testDisconnectCancelsPendingPeerBatch {
+    [self checkPeerWithFrames:100 bytes:1024 limit:16 disconnect:YES];
 }
 
 - (void)withCrashStore:(void (^)(KSCrashReportStore *store))test {
