@@ -25,6 +25,9 @@
 #import "NetworkUtil.h"
 #import "PeerUtil.h"
 
+// This is the same persisted flag read by BTPeerManager.doneSyncFromSPV.
+extern NSString *const BITHERI_DONE_SYNC_FROM_SPV;
+
 @interface BlockUtil ()
 
 @property(nonatomic, strong) BTBlockChain *blockChain;
@@ -114,13 +117,18 @@ static NSData *headerHash(id value) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (request != self.spvRequest) return;
         if ([BTSettings instance].getAppMode == COLD) {
-            self.spvRequest = nil;
+            [self cancelSPVInitialization];
             return;
+        }
+        BTBlock *tip = self.blockChain.lastBlock;
+        if (!tip || ![[UserDefaultsUtil instance] getDownloadSpvFinish]) {
+            // A saved block can outlive an interrupted initialization. Recheck headers before wallet sync.
+            [NSUserDefaults.standardUserDefaults setBool:NO forKey:BITHERI_DONE_SYNC_FROM_SPV];
+            [[UserDefaultsUtil instance] setDownloadSpvFinish:NO];
         }
 #if BITCOIN_TESTNET
         [self downloadFromSource:SPVBlockSourceBither request:request];
 #else
-        BTBlock *tip = self.blockChain.lastBlock;
         if (!tip) {
             [self downloadFromSource:SPVBlockSourceMempool request:request];
         } else if (self.blockChain.spvCheckpoint && tip.blockNo == self.blockChain.spvCheckpoint.blockNo) {
@@ -171,7 +179,7 @@ static NSData *headerHash(id value) {
     [[BitherApi instance] getSpvBlockFromSource:source height:0 completion:^(NSDictionary *dict) {
         if (request != self.spvRequest) return;
         if ([BTSettings instance].getAppMode == COLD) {
-            self.spvRequest = nil;
+            [self cancelSPVInitialization];
             return;
         }
         BTBlock *block = [BlockUtil blockFromResponse:dict source:source];
@@ -213,7 +221,7 @@ static NSData *headerHash(id value) {
     [[BTPeerManager instance] verifyRestoredTip:tip checkpoint:checkpoint completion:^(BOOL verified) {
         if (request != self.spvRequest) return;
         if ([BTSettings instance].getAppMode != HOT) {
-            self.spvRequest = nil;
+            [self cancelSPVInitialization];
             return;
         }
         BTBlock *stored = [[BTBlockProvider instance] getLastBlock];
@@ -234,14 +242,20 @@ static NSData *headerHash(id value) {
     [self finishSPVInitialization:[self.blockChain addSPVBlock:block]];
 }
 
+- (void)cancelSPVInitialization {
+    self.spvRequest = nil;
+    [[PeerUtil instance] spvInitializationFinished:NO];
+}
+
 - (void)finishSPVInitialization:(BOOL)saved {
     [[UserDefaultsUtil instance] setDownloadSpvFinish:saved];
     self.spvRequest = nil;
-    if (saved) {
-        if ([self.delegate respondsToSelector:@selector(success)]) [self.delegate success];
-        else if ([BTSettings instance].getAppMode == HOT) [[PeerUtil instance] continuePeerStartup];
-    } else if ([self.delegate respondsToSelector:@selector(error)]) {
+    if (saved && [self.delegate respondsToSelector:@selector(success)]) {
+        [self.delegate success];
+    } else if (!saved && [self.delegate respondsToSelector:@selector(error)]) {
         [self.delegate error];
+    } else if ([BTSettings instance].getAppMode == HOT) {
+        [[PeerUtil instance] spvInitializationFinished:saved];
     }
 }
 

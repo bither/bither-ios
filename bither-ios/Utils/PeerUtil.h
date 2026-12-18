@@ -24,8 +24,9 @@
 + (PeerUtil *)instance;
 
 - (void)startPeer;
-// A deferred SPV completion must respect a stop requested after startup.
-- (void)continuePeerStartup;
+// Repeated send taps share startup and only the latest banner is needed.
+- (void)ensurePeerConnectionWithCompletion:(VoidBlock)completion;
+- (void)spvInitializationFinished:(BOOL)success;
 - (void)networkChanged:(NetworkStatus)status;
 - (void)clearPeerAndRestart;
 

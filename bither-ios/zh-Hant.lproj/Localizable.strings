@@ -392,7 +392,7 @@
 
 "Send failed. Sending coins this few will be igored."="發送失敗. 這樣小額的交易會被忽略.";
 "%@ BTC to be confirmed."="%@ BTC 正在等待確認.";
-"Send failed. You don\'t have enough coins available for transaction fee."="發送失敗. 可用余額不足以支付手續費.";
+"Send failed. You don\'t have enough coins available for transaction fee."="發送失敗. 餘額不足以支付礦工費.";
 "Send failed. You don\'t have enough coins available."="發送失敗. 可用余額不足.";
 "Send failed. Lack of %@ BTC."="發送失敗. 可用余額中缺少 %@ BTC. ";
 "Send failed. Transaction size is to large."="發送失敗. 交易大小过大.";

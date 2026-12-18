@@ -24,6 +24,8 @@
 #import "DialogProgressChangable.h"
 #import "UserDefaultsUtil.h"
 #import "UIViewController+PiShowBanner.h"
+#import <Bitheri/BTIn.h>
+#import <Bitheri/BTSettings.h>
 #import <Bitheri/BTPeerManager.h>
 #import <Bitheri/BTQRCodeUtil.h>
 #import "PeerUtil.h"
@@ -188,8 +190,102 @@
     });
 }
 
+// The cold-wallet flow supports only the wallet's fixed BTC transaction format.
+static BOOL supportsColdSigning(BTTx *tx) {
+    return tx.txVer == TX_VERSION && tx.txLockTime == TX_LOCKTIME;
+}
+
+- (BTBIP32Key *)segwitSigningKeyForAddress:(BTHDAccountAddress *)address {
+    if (!address.isSegwit || address.index < 0) return nil;
+    NSData *pub = address.pathType == INTERNAL_BIP49_PATH
+            ? [self.address getInternalPub:address.pathType] : [self.address getExternalPub:address.pathType];
+    if (pub.length != 65) return nil;
+    BTBIP32Key *root = [[BTBIP32Key alloc] initWithMasterPubKey:pub];
+    if (![root.key.publicKey isEqualToData:root.pubKey]) return nil;
+    BTBIP32Key *key = [root deriveSoftened:address.index];
+    return key.pubKey.length == 33 && [key.toSegwitAddress isEqualToString:address.address] ? key : nil;
+}
+
+// Witness signatures consist of two minimally encoded positive DER integers
+// followed by the hash type. OpenSSL alone may accept trailing bytes.
+static BOOL isCanonicalWitnessSignature(const uint8_t *signature, NSUInteger length) {
+    if (length < 9 || length > 73 || signature[0] != 0x30 || signature[1] != length - 3 ||
+            signature[length - 1] != SIG_HASH_ALL) return NO;
+    NSUInteger offset = 2;
+    for (int i = 0; i < 2; i++) {
+        if (offset + 2 >= length - 1 || signature[offset] != 0x02) return NO;
+        NSUInteger size = signature[offset + 1];
+        offset += 2;
+        if (!size || offset + size > length - 1 || (signature[offset] & 0x80)) return NO;
+        if (size > 1 && !signature[offset] && !(signature[offset + 1] & 0x80)) return NO;
+        offset += size;
+    }
+    return offset == length - 1;
+}
+
+// Only witnesses have an item count and require SIGHASH_ALL. A legacy input
+// in a mixed transaction commits to the fields specified by its own signature.
+- (BOOL)verifyColdSignature:(NSData *)reply forInput:(BTIn *)input segwitKey:(BTBIP32Key *)segwitKey {
+    if (!supportsColdSigning(self.tx) || !input || input.inSn >= self.tx.ins.count ||
+            self.tx.ins[input.inSn] != input) return NO;
+    const uint8_t *bytes = reply.bytes;
+    NSUInteger sigOffset = segwitKey ? 2 : 1;
+    if (reply.length < sigOffset || (segwitKey && bytes[0] != 2)) return NO;
+    NSUInteger sigLength = bytes[sigOffset - 1];
+    NSUInteger keyOffset = sigOffset + sigLength;
+    if (sigLength < 9 || sigLength > 73 || reply.length != keyOffset + 34 ||
+            bytes[keyOffset] != 33) return NO;
+    if (bytes[keyOffset + 1] != 0x02 && bytes[keyOffset + 1] != 0x03) return NO;
+    NSData *pubKey = [reply subdataWithRange:NSMakeRange(keyOffset + 1, 33)];
+    NSMutableData *script = [NSMutableData data];
+    if (segwitKey) {
+        if (![pubKey isEqualToData:segwitKey.pubKey] || !isCanonicalWitnessSignature(bytes + sigOffset, sigLength)) return NO;
+        [script appendScriptPubKeyForAddress:segwitKey.toSegwitAddress];
+    } else {
+        [script appendScriptPubKeyForHash:pubKey.hash160];
+    }
+    if (![script isEqualToData:input.inScript]) return NO;
+
+    NSData *hash;
+    if (segwitKey) {
+        hash = [self.tx getSegwitUnsignedInHashesForRedeemScript:segwitKey.getRedeemScript btIn:input];
+    } else {
+        uint8_t hashType = bytes[keyOffset - 1];
+        @try {
+            hash = [self.tx hashForSignature:input.inSn connectedScript:input.inScript sigHashType:hashType];
+        } @catch (NSException *exception) {
+            // Older Bitheri versions can raise a range exception for SIGHASH_NONE.
+            if (![exception.name isEqualToString:NSRangeException]) @throw;
+            return NO;
+        }
+    }
+    NSData *signature = [reply subdataWithRange:NSMakeRange(sigOffset, sigLength - 1)];
+    BTKey *key = segwitKey ? segwitKey.key : [BTKey keyWithPublicKey:pubKey];
+    return hash.length == 32 && [key verify:hash signature:signature];
+}
+
+- (void)signingFailed {
+    [self onSendTxCanceled];
+    [self showAlertWithMessage:NSLocalizedString(@"Send failed.", nil)];
+}
+
+- (NSString *)signingAddressForTransaction:(BTTx *)tx addresses:(NSArray<BTHDAccountAddress *> *)addresses {
+    if (!tx.ins.count || addresses.count != tx.ins.count) return nil;
+    if (tx.outs.count != 1) {
+        return [self.address addressForPath:[AddressTypeUtil getCurrentAddressInternalPathType]];
+    }
+    // A sweep has no change. Use the first input, as in the Android signing QR.
+    NSString *sender = addresses.firstObject.address;
+    if (!sender.isValidBitcoinAddress) return nil;
+    NSMutableData *script = [NSMutableData data];
+    [script appendScriptPubKeyForAddress:sender];
+    BTIn *input = tx.ins.firstObject;
+    return [script isEqualToData:input.inScript] ? sender : nil;
+}
+
 - (void)onSendTxConfirmed:(BTTx *)tx {
-    if (!tx) {
+    if (tx != self.tx || !supportsColdSigning(tx) || !tx.ins.count) {
+        [self signingFailed];
         return;
     }
     QrCodeViewController *qr = [self.storyboard instantiateViewControllerWithIdentifier:@"QrCode"];
@@ -199,10 +295,14 @@
     QRCodeTxTransport *txTrans = [[QRCodeTxTransport alloc] init];
     txTrans.fee = self.tx.feeForTransaction;
     txTrans.to = [tx amountSentTo:[self getToAddress]];
-    txTrans.myAddress = [self.address addressForPath:[AddressTypeUtil getCurrentAddressInternalPathType]];
     txTrans.toAddress = self.tfAddress.text;
     NSMutableArray *array = [[NSMutableArray alloc] init];
-    NSArray *addresses = [self.address getSigningAddressesForInputs:self.tx.ins];
+    NSArray *addresses = [self.address getSigningAddressesForInputs:tx.ins];
+    txTrans.myAddress = [self signingAddressForTransaction:tx addresses:addresses];
+    if (!txTrans.myAddress.length) {
+        [self signingFailed];
+        return;
+    }
     NSMutableArray *paths = [NSMutableArray new];
     for (int i = 0; i < addresses.count; i++) {
         BTHDAccountAddress *a = addresses[i];
@@ -212,8 +312,11 @@
         [paths addObject:path];
         BTIn *btIn = tx.ins[i];
         if (path.isSegwit) {
-            BTBIP32Key *root = [[BTBIP32Key alloc] initWithMasterPubKey:[self.address getExternalPub:a.pathType]];
-            BTBIP32Key *key = [root deriveSoftened:a.index];
+            BTBIP32Key *key = [self segwitSigningKeyForAddress:a];
+            if (!key) {
+                [self signingFailed];
+                return;
+            }
             [array addObject:[NSString hexWithData:[tx getSegwitUnsignedInHashesForRedeemScript:key.getRedeemScript btIn:btIn]]];
             if (!tx.isSegwitAddress) {
                 tx.isSegwitAddress = true;
@@ -333,12 +436,12 @@
         [reader.presentingViewController dismissViewControllerAnimated:YES completion:^{
             self.btnSend.enabled = NO;
             NSArray *strs = [BTQRCodeUtil splitQRCode:result];
-            BOOL success = strs.count == self.tx.ins.count;
+            BOOL success = supportsColdSigning(self.tx) && strs.count > 0 && strs.count == self.tx.ins.count;
             NSMutableArray *sigs = [[NSMutableArray alloc] init];
-            if(success){
+            if (success) {
                 for (NSString *s in strs) {
-                    NSData* d = [s hexToData];
-                    if(!d){
+                    NSData *d = [s hexToData];
+                    if (!d.length || d.length * 2 != s.length) {
                         success = NO;
                         break;
                     }
@@ -348,13 +451,20 @@
             if (success) {
                 if (self.tx.isSegwitAddress) {
                     NSArray *signingAddresses = [self.address getSigningAddressesForInputs:self.tx.ins];
+                    if (signingAddresses.count != sigs.count) {
+                        [self signingFailed];
+                        return;
+                    }
                     NSMutableArray *signatures = [NSMutableArray arrayWithCapacity:signingAddresses.count];
                     NSMutableArray *witnesses = [NSMutableArray arrayWithCapacity:signingAddresses.count];
                     for (int i = 0; i < signingAddresses.count; i++) {
                         BTHDAccountAddress *a = signingAddresses[i];
+                        BTBIP32Key *key = a.isSegwit ? [self segwitSigningKeyForAddress:a] : nil;
+                        if ((a.isSegwit && !key) || ![self verifyColdSignature:sigs[i] forInput:self.tx.ins[i] segwitKey:key]) {
+                            [self signingFailed];
+                            return;
+                        }
                         if (a.isSegwit) {
-                            BTBIP32Key *root = [[BTBIP32Key alloc] initWithMasterPubKey:[self.address getExternalPub:a.pathType]];
-                            BTBIP32Key *key = [root deriveSoftened:a.index];
                             [signatures addObject:[BTHDAccountUtil getRedeemScript:key.pubKey]];
                             [witnesses addObject:sigs[i]];
                         } else {
@@ -377,9 +487,7 @@
                     });
                 }];
             } else {
-                self.btnSend.enabled = YES;
-                self.tx = nil;
-                [self showAlertWithMessage:NSLocalizedString(@"Send failed.", nil)];
+                [self signingFailed];
             }
         }];
     }

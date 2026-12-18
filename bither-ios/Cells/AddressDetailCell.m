@@ -136,11 +136,13 @@
 }
 
 - (IBAction)sendPressed:(id)sender {
-    NSString *msg = [SendUtil isCanSend:self.address.isSyncComplete];
-    if (msg != NULL) {
-        [self.getUIViewController showBannerWithMessage:msg belowView:nil belowTop:0 autoHideIn:1 withCompletion:nil];
-        return;
-    }
+    __weak UIViewController *screen = self.getUIViewController;
+    if (![SendUtil canSendFromAddress:self.address blockedMessage:^(NSString *message) {
+        UIViewController *current = screen;
+        if (current.viewIfLoaded.window) {
+            [current showBannerWithMessage:message belowView:nil belowTop:0 autoHideIn:1 withCompletion:nil];
+        }
+    }]) return;
     if (self.address.isHDAccount) {
         if (self.address.hasPrivKey) {
             HDAccountSendViewController *send = [self.getUIViewController.storyboard instantiateViewControllerWithIdentifier:@"HDAccountSend"];

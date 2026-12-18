@@ -53,6 +53,7 @@
 // Older Bitheri pods only expose individual address lookups.
 @interface BTHDAccount (SegwitReadiness)
 - (BOOL)hasCompleteSegwitAddresses;
+- (BOOL)isLegacyMonitoredAccount;
 @end
 
 @interface Setting () <DialogPasswordDelegate>
@@ -405,11 +406,11 @@ static Setting *ApiConfigSetting;
 
 }
 
-+ (BOOL)needsHotSegwitAddresses:(BTHDAccount *)account {
-    int hotId = (int)account.getHDAccountId;
++ (BOOL)needsSegwitAddresses:(BTHDAccount *)account {
+    if ([account respondsToSelector:@selector(hasCompleteSegwitAddresses)]) return !account.hasCompleteSegwitAddresses;
+    int accountId = (int)account.getHDAccountId;
     BTHDAccountProvider *provider = [BTHDAccountProvider instance];
-    if ([provider getSegwitExternalPub:hotId].length != 65 || [provider getSegwitInternalPub:hotId].length != 65) return YES;
-    if ([account respondsToSelector:@selector(hasCompleteSegwitAddresses)]) return ![account hasCompleteSegwitAddresses];
+    if ([provider getSegwitExternalPub:accountId].length != 65 || [provider getSegwitInternalPub:accountId].length != 65) return YES;
     NSInteger receive = [account issuedExternalIndexForPathType:EXTERNAL_BIP49_PATH] + 1;
     NSInteger change = [account issuedInternalIndexForPathType:INTERNAL_BIP49_PATH] + 1;
     return ![account addressForPath:EXTERNAL_BIP49_PATH atIndex:receive].address.isValidBitcoinAddress ||
@@ -428,28 +429,25 @@ static Setting *ApiConfigSetting;
                 return;
             }
             BTAddressManager *addressManager = [BTAddressManager instance];
-            if (addressManager.hasHDAccountHot) {
-                BOOL needsSegwit = [self needsHotSegwitAddresses:addressManager.hdAccountHot];
-                if (addressManager.hasHDAccountMonitored && ![[BTHDAccountProvider instance] getSegwitExternalPub:(int) addressManager.hdAccountMonitored.getHDAccountId]) {
-                    DialogAlert *dialogAlert = [[DialogAlert alloc] initWithConfirmMessage:NSLocalizedString(@"address_type_switch_hd_account_cold_no_segwit_pub_tips", nil) confirm:^{
-                        [Setting changeAddressType:controller isOpenSegwit:needsSegwit];
-                    }];
-                    dialogAlert.touchOutSideToDismiss = false;
-                    [dialogAlert showInWindow:controller.view.window];
-                } else {
-                    [Setting changeAddressType:controller isOpenSegwit:needsSegwit];
-                }
-            } else if (addressManager.hasHDAccountMonitored) {
-                if (![[BTHDAccountProvider instance] getSegwitExternalPub:(int) addressManager.hdAccountMonitored.getHDAccountId]) {
-                    DialogAlert *dialogAlert = [[DialogAlert alloc] initWithConfirmMessage:NSLocalizedString(@"address_type_switch_hd_account_cold_no_segwit_pub_tips", nil) confirm:^{ }];
-                    dialogAlert.touchOutSideToDismiss = false;
-                    [dialogAlert showInWindow:controller.view.window];
-                } else {
-                    [Setting changeAddressType:controller isOpenSegwit:false];
-                }
-            } else {
+            BTHDAccount *hot = addressManager.hdAccountHot;
+            BTHDAccount *monitored = addressManager.hdAccountMonitored;
+            if (!hot && !monitored) {
                 [Setting showMessage:controller msg:@"open_segwit_only_support_hd_account"];
+                return;
             }
+            BOOL needsSegwit = hot && [self needsSegwitAddresses:hot];
+            if (monitored && [self needsSegwitAddresses:monitored]) {
+                // Only a regular-only watch wallet can stay on legacy change alongside a hot wallet.
+                BOOL canContinue = hot && [monitored respondsToSelector:@selector(isLegacyMonitoredAccount)] &&
+                        monitored.isLegacyMonitoredAccount;
+                DialogAlert *alert = [[DialogAlert alloc] initWithConfirmMessage:NSLocalizedString(@"address_type_switch_hd_account_cold_no_segwit_pub_tips", nil) confirm:^{
+                    if (canContinue) [Setting changeAddressType:controller isOpenSegwit:needsSegwit];
+                }];
+                alert.touchOutSideToDismiss = false;
+                [alert showInWindow:controller.view.window];
+                return;
+            }
+            [Setting changeAddressType:controller isOpenSegwit:needsSegwit];
         }];
     }
     return AddressTypeSetting;
@@ -482,7 +480,7 @@ static Setting *ApiConfigSetting;
     [dialogProgrees showInWindow:self.controller.view.window completion:^{
         [[[BTAddressManager instance] hdAccountHot] addSegwitPub:password complete:^(BOOL isSuccess) {
             [dialogProgrees dismiss];
-            if (isSuccess && ![Setting needsHotSegwitAddresses:[BTAddressManager instance].hdAccountHot]) {
+            if (isSuccess && ![Setting needsSegwitAddresses:[BTAddressManager instance].hdAccountHot]) {
                 [Setting changeAddressTypeSuccess:self.controller];
             } else {
                 [Setting showMessage:self.controller msg:NSLocalizedString(@"address_type_switch_failure_tips", nil)];

@@ -11,9 +11,12 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+@class BTAddress;
+
 @interface SendUtil : NSObject
 
-+ (NSString *)isCanSend:(BOOL)isSyncComplete;
+// A blocked tap never resumes sending. Its message may arrive after peer startup.
++ (BOOL)canSendFromAddress:(BTAddress *)address blockedMessage:(StringBlock)showMessage;
 
 + (void)sendWithMinerFeeMode:(MinerFeeMode)minerFeeMode minerFeeBase:(uint64_t)minerFeeBase sendBlock:(UInt64ResponseBlock)sendBlock cancelBlock:(VoidBlock)cancelBlock;
 

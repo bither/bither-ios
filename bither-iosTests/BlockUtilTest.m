@@ -22,14 +22,17 @@
 #import "BlockUtil.h"
 #import "BitherApi.h"
 #import "PeerUtil.h"
+#import "SendUtil.h"
 #import "TransactionsUtil.h"
 #import "AppDelegate.h"
 #import "HotViewController.h"
+#import "BTAddress.h"
 #import "BTAddressManager.h"
 #import "BTBlockChain.h"
 #import "BTBlockProvider.h"
 #import "BTPeerManager.h"
 #import "BTDatabaseManager.h"
+#import "BTSettings.h"
 #import "UserDefaultsUtil.h"
 
 // The app and its hosted test bundle both link the static pod. Exercise the same singletons as BlockUtil.
@@ -51,7 +54,9 @@ static Class walletClass(Class cls) {
 @property(strong) NSMutableArray *events;
 @property BOOL running;
 @property BOOL connected;
-@property BOOL doneSyncFromSPV;
+@property(copy) NSNumber *blocksRemainingForSend;
+@property(nonatomic) BOOL doneSyncFromSPV;
+@property BOOL readStoredSyncFlag;
 @property BOOL syncSpvFinish;
 @property BOOL allSyncComplete;
 @property NetworkStatus currentReachabilityStatus;
@@ -61,6 +66,9 @@ static Class walletClass(Class cls) {
 @end
 
 @implementation PeerRestartRecorder
+- (BOOL)doneSyncFromSPV {
+    return self.readStoredSyncFlag ? [NSUserDefaults.standardUserDefaults boolForKey:@"bitheri_done_sync_from_spv"] : _doneSyncFromSPV;
+}
 - (void)confirmInitialBlock:(BTBlock *)block forHeightCheck:(BTBlock *)candidate {
     if (candidate == self.pendingHeightCheck) self.confirmed = block;
 }
@@ -68,9 +76,11 @@ static Class walletClass(Class cls) {
     self.verify = completion;
 }
 - (void)clearPeers { [self.events addObject:@"clear"]; }
+- (void)refreshBloomFilterAndMempool { [self.events addObject:@"refresh"]; }
+- (void)syncSpvBlock { [self.events addObject:@"download"]; }
 - (void)start { self.running = YES; [self.events addObject:@"start"]; }
 - (void)stop { self.running = self.connected = NO; [self.events addObject:@"stop"]; }
-- (void)continuePeerStartup { [self.events addObject:@"resume"]; }
+- (void)spvInitializationFinished:(BOOL)success { [self.events addObject:success ? @"resume" : @"failed"]; }
 @end
 
 @interface AppDelegate (NetworkTests)
@@ -92,6 +102,7 @@ static Class walletClass(Class cls) {
 @end
 
 @interface BlockUtilTest : XCTestCase <DowloadSpvDelegate>
+@property(strong) BTAddress *sendingAddress;
 @property NSUInteger successes;
 @property NSUInteger failures;
 @property(copy) NSArray *responses;
@@ -131,6 +142,335 @@ static Class walletClass(Class cls) {
         [[BTSettings instance] setAppMode:mode];
         if (mode == NoChoose) [NSUserDefaults.standardUserDefaults removeObjectForKey:@"app_mode"];
     }
+}
+
+- (void)withSendPeers:(void (^)(PeerUtil *, PeerRestartRecorder *))test {
+    [self withHotPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        Method network = class_getClassMethod(walletClass(Reachability.class), @selector(reachabilityForInternetConnection));
+        Method wifi = class_getClassMethod(walletClass(Reachability.class), @selector(reachabilityForLocalWiFi));
+        Method util = class_getClassMethod(PeerUtil.class, @selector(instance));
+        IMP getNetwork = imp_implementationWithBlock(^id(id receiver) { return recorder; });
+        IMP getUtil = imp_implementationWithBlock(^id(id receiver) { return peers; });
+        IMP oldNetwork = method_setImplementation(network, getNetwork);
+        IMP oldWifi = method_setImplementation(wifi, getNetwork);
+        IMP oldUtil = method_setImplementation(util, getUtil);
+        @try {
+            recorder.connected = recorder.running = NO;
+            recorder.currentReachabilityStatus = ReachableViaWiFi;
+            self.sendingAddress = [BTAddress new];
+            self.sendingAddress.isSyncComplete = YES;
+            test(peers, recorder);
+        } @finally {
+            method_setImplementation(util, oldUtil);
+            method_setImplementation(wifi, oldWifi);
+            method_setImplementation(network, oldNetwork);
+            imp_removeBlock(getUtil);
+            imp_removeBlock(getNetwork);
+        }
+    }];
+}
+
+- (NSString *)blockedSendMessage {
+    XCTestExpectation *shown = [self expectationWithDescription:@"send check reports a message"];
+    __block NSString *message;
+    XCTAssertFalse([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *tip) {
+        XCTAssertTrue(NSThread.isMainThread);
+        message = tip;
+        [shown fulfill];
+    }]);
+    [self waitForExpectations:@[shown] timeout:3];
+    return message;
+}
+
+#ifdef ERR_TX_MISSING_CHANGE_ADDRESS_CODE
+- (void)testMissingChangeAddressShowsGenericSendFailure {
+    NSError *error = [NSError errorWithDomain:ERROR_DOMAIN code:ERR_TX_MISSING_CHANGE_ADDRESS_CODE userInfo:nil];
+    XCTAssertEqualObjects([TransactionsUtil getCompleteTxForError:error], NSLocalizedString(@"Send failed.", nil));
+}
+#endif
+
+- (void)testSendWithoutVerifiedPeersRestartsOnlyEligibleConnections {
+    [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected_scan", nil));
+        XCTAssertEqualObjects(recorder.events, (@[@"start"]));
+        recorder.connected = YES;
+        XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"no_sync_complete", nil));
+        recorder.blocksRemainingForSend = @1;
+        XCTAssertNotNil(self.blockedSendMessage);
+        recorder.blocksRemainingForSend = @0;
+        XCTAssertTrue([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *message) { XCTFail(@"%@", message); }]);
+        XCTAssertEqualObjects(recorder.events, (@[@"start"]));
+
+        recorder.blocksRemainingForSend = nil;
+        recorder.connected = NO;
+        recorder.currentReachabilityStatus = ReachableViaWWAN;
+        recorder.syncSpvFinish = NO;
+        XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected", nil));
+        XCTAssertFalse(recorder.running); // Wi-Fi only.
+        [peers stopPeer];
+        recorder.currentReachabilityStatus = ReachableViaWiFi;
+        [recorder.events removeAllObjects];
+        XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected", nil));
+        XCTAssertEqual(recorder.events.count, 0u);
+    }];
+}
+
+- (void)testSendShowsRemainingBlocksWhenPeerVerifiesBeforeFeedback {
+    [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        recorder.running = YES;
+        XCTestExpectation *shown = [self expectationWithDescription:@"send shows sync progress"];
+        XCTAssertFalse([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *message) {
+            XCTAssertTrue(NSThread.isMainThread);
+            XCTAssertEqualObjects(message, ([NSString stringWithFormat:NSLocalizedString(@"tip_sync_block_height", nil), @10]));
+            [shown fulfill];
+        }]);
+        recorder.connected = YES;
+        recorder.blocksRemainingForSend = @10;
+        [self waitForExpectations:@[shown] timeout:3];
+    }];
+}
+
+- (void)testSendSuppressesStaleSearchMessageWhenPeerVerifiesBeforeFeedback {
+    [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        recorder.running = YES;
+        XCTAssertFalse([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *message) {
+            XCTFail(@"Unexpected search message after verification: %@", message);
+        }]);
+        recorder.connected = YES;
+        recorder.blocksRemainingForSend = @0;
+        XCTestExpectation *drained = [self expectationWithDescription:@"send feedback completed"];
+        dispatch_async(dispatch_get_main_queue(), ^{ [drained fulfill]; });
+        [self waitForExpectations:@[drained] timeout:3];
+        XCTAssertTrue([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *message) {
+            XCTFail(@"%@", message);
+        }]);
+    }];
+}
+
+- (void)testSendRetriesRunningManagerAndChecksOnlyTheSendingAddress {
+    [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        recorder.running = YES;
+        recorder.allSyncComplete = NO;
+        self.sendingAddress.isSyncComplete = NO;
+        XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected_scan", nil));
+        XCTAssertEqualObjects(recorder.events, (@[@"start"])); // Retry on the existing manager, no stop.
+        recorder.connected = YES;
+        recorder.blocksRemainingForSend = @0;
+        XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"no_sync_complete", nil));
+        self.sendingAddress.isSyncComplete = YES;
+        XCTAssertTrue([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *message) {
+            XCTFail(@"%@", message);
+        }]);
+        XCTAssertEqualObjects(recorder.events, (@[@"start"]));
+    }];
+}
+
+- (void)testAllowedNetworkChangeKeepsSendReconnectRunning {
+    [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        [[UserDefaultsUtil instance] setSyncBlockOnlyWifi:NO];
+        recorder.running = YES;
+        recorder.allSyncComplete = NO;
+        XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected_scan", nil));
+        XCTAssertEqualObjects(recorder.events, (@[@"start"]));
+
+        recorder.currentReachabilityStatus = ReachableViaWWAN;
+        [peers networkChanged:recorder.currentReachabilityStatus];
+        XCTAssertTrue(recorder.running);
+        XCTAssertEqualObjects(recorder.events, (@[@"start", @"start"]));
+
+        recorder.connected = YES;
+        [peers networkChanged:ReachableViaWiFi];
+        XCTAssertEqualObjects(recorder.events, (@[@"start", @"start"]));
+    }];
+}
+
+- (void)testSendRetriesMissingSPVBlockAndWaitsForPeerStartup {
+    [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
+            BlockUtil *blocks = [BlockUtil new];
+            [blocks setValue:[walletClass(BTBlockChain.class) new] forKey:@"blockChain"];
+            Method instance = class_getClassMethod(BlockUtil.class, @selector(instance));
+            IMP useWallet = imp_implementationWithBlock(^id(id receiver) { return blocks; });
+            IMP original = method_setImplementation(instance, useWallet);
+            @try {
+                [defaults setDownloadSpvFinish:YES]; // Stale preference, empty block database.
+                recorder.readStoredSyncFlag = YES;
+                recorder.allSyncComplete = NO;
+                [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"bitheri_done_sync_from_spv"];
+                self.responses = @[];
+                XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected", nil));
+                XCTAssertEqual(self.requests.count, 3u);
+                XCTAssertFalse(blocks.syncSpvFinish);
+                XCTAssertFalse(recorder.doneSyncFromSPV);
+                XCTAssertFalse(recorder.running);
+
+                [self.requests removeAllObjects];
+                [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"bitheri_done_sync_from_spv"];
+                self.responses = @[@(self.sampleBoundary.blockNo + 5), @[[self mempoolBlock:self.sampleBoundary]]];
+                XCTAssertFalse([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *message) {
+                    XCTFail(@"Repeated taps should share one banner, got %@", message);
+                }]);
+                XCTAssertFalse(recorder.running);
+                XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected_scan", nil));
+                XCTAssertTrue(blocks.syncSpvFinish);
+                XCTAssertFalse(recorder.doneSyncFromSPV);
+                XCTAssertEqual(self.requests.count, 2u);
+                XCTAssertTrue(recorder.running);
+            } @finally {
+                method_setImplementation(instance, original);
+                imp_removeBlock(useWallet);
+            }
+        }];
+    }];
+}
+
+- (void)testSendResumesHeaderSyncAfterInterruptedCheckpointSave {
+    [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
+            BTBlockChain *chain = [walletClass(BTBlockChain.class) new];
+            XCTAssertTrue([chain addSPVBlock:self.sampleBoundary]);
+            // Reopen after SQLite committed the block but before the download flag was saved.
+            [defaults setDownloadSpvFinish:NO];
+            [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"bitheri_done_sync_from_spv"];
+            recorder.readStoredSyncFlag = YES;
+            recorder.allSyncComplete = NO;
+            BlockUtil *blocks = [BlockUtil new];
+            BTBlockChain *reopened = [walletClass(BTBlockChain.class) new];
+            [blocks setValue:reopened forKey:@"blockChain"];
+            Method instance = class_getClassMethod(BlockUtil.class, @selector(instance));
+            Method sync = class_getClassMethod(TransactionsUtil.class, @selector(syncWallet:andErrorCallBack:addressTxLoading:));
+            IMP useWallet = imp_implementationWithBlock(^id(id receiver) { return blocks; });
+            IMP wallet = imp_implementationWithBlock(^(id receiver, VoidBlock done, ErrorHandler fail, StringBlock loading) {
+                [recorder.events addObject:@"sync"];
+                fail([NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil]);
+            });
+            IMP original = method_setImplementation(instance, useWallet);
+            IMP oldSync = method_setImplementation(sync, wallet);
+            @try {
+                XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected_scan", nil));
+                XCTAssertTrue(blocks.syncSpvFinish);
+                XCTAssertFalse(recorder.doneSyncFromSPV);
+                XCTAssertTrue(recorder.running);
+                XCTAssertFalse([recorder.events containsObject:@"sync"]);
+                XCTAssertEqual(self.requests.count, 0u);
+                XCTAssertEqual(reopened.getBlockCount, 1);
+                XCTAssertEqualObjects(reopened.lastBlock.blockHash, self.sampleBoundary.blockHash);
+            } @finally {
+                method_setImplementation(sync, oldSync);
+                method_setImplementation(instance, original);
+                imp_removeBlock(wallet);
+                imp_removeBlock(useWallet);
+            }
+        }];
+    }];
+}
+
+- (void)testSendRecoveryRespectsNetworkChangesAndExplicitStopDuringDownload {
+    [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        for (NSNumber *stop in @[@NO, @YES]) {
+            recorder.running = NO;
+            recorder.syncSpvFinish = NO;
+            recorder.currentReachabilityStatus = ReachableViaWiFi;
+            [recorder.events removeAllObjects];
+            XCTestExpectation *shown = [self expectationWithDescription:@"startup was interrupted"];
+            XCTAssertFalse([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *message) {
+                XCTAssertEqualObjects(message, NSLocalizedString(@"tip_no_peers_connected", nil));
+                [shown fulfill];
+            }]);
+            XCTAssertEqualObjects(recorder.events.lastObject, @"download");
+            if (stop.boolValue) [peers stopPeer];
+            else recorder.currentReachabilityStatus = ReachableViaWWAN;
+            recorder.syncSpvFinish = YES;
+            [peers spvInitializationFinished:YES];
+            [self waitForExpectations:@[shown] timeout:3];
+            XCTAssertFalse(recorder.running);
+            [peers networkChanged:ReachableViaWiFi];
+            XCTAssertEqual(recorder.running, !stop.boolValue);
+        }
+    }];
+}
+
+- (void)checkRecoveredPeerWithWalletSyncSuccess:(BOOL)success {
+    [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        recorder.allSyncComplete = recorder.doneSyncFromSPV = NO;
+        XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected_scan", nil));
+        recorder.connected = recorder.doneSyncFromSPV = YES;
+        recorder.blocksRemainingForSend = @0;
+        [recorder.events removeAllObjects];
+        Method sync = class_getClassMethod(TransactionsUtil.class, @selector(syncWallet:andErrorCallBack:addressTxLoading:));
+        IMP wallet = imp_implementationWithBlock(^(id receiver, VoidBlock done, ErrorHandler fail, StringBlock loading) {
+            [recorder.events addObject:@"sync"];
+            if (success) {
+                recorder.allSyncComplete = YES;
+                done();
+            } else {
+                fail([NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil]);
+            }
+        });
+        IMP original = method_setImplementation(sync, wallet);
+        @try {
+            [NSNotificationCenter.defaultCenter postNotificationName:BTPeerManagerSyncFromSPVFinishedNotification object:nil];
+            XCTAssertEqualObjects(recorder.events, (success ? @[@"sync", @"refresh"] : @[@"sync"]));
+            XCTAssertTrue(recorder.connected);
+            XCTAssertTrue([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *message) {
+                XCTFail(@"%@", message);
+            }]);
+            self.sendingAddress.isSyncComplete = NO;
+            XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"no_sync_complete", nil));
+        } @finally {
+            method_setImplementation(sync, original);
+            imp_removeBlock(wallet);
+        }
+    }];
+}
+
+- (void)testRecoveredPeerRemainsAvailableWhileOtherAddressesSync {
+    [self checkRecoveredPeerWithWalletSyncSuccess:NO];
+    [self checkRecoveredPeerWithWalletSyncSuccess:YES];
+}
+
+- (void)testSendWaitsForOtherAddressesBeforeReportingPeerState {
+    [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        recorder.allSyncComplete = NO;
+        __block VoidBlock succeed;
+        __block ErrorHandler fail;
+        __block XCTestExpectation *started;
+        Method sync = class_getClassMethod(TransactionsUtil.class, @selector(syncWallet:andErrorCallBack:addressTxLoading:));
+        IMP wallet = imp_implementationWithBlock(^(id receiver, VoidBlock done, ErrorHandler error, StringBlock loading) {
+            succeed = done;
+            fail = error;
+            [started fulfill];
+        });
+        IMP original = method_setImplementation(sync, wallet);
+        @try {
+            for (NSNumber *success in @[@NO, @YES]) {
+                started = [self expectationWithDescription:@"synchronize the other address"];
+                XCTestExpectation *shown = [self expectationWithDescription:@"report final manager status"];
+                __block NSString *message = nil;
+                XCTAssertFalse([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *tip) {
+                    XCTAssertTrue(NSThread.isMainThread);
+                    message = tip;
+                    [shown fulfill];
+                }]);
+                [self waitForExpectations:@[started] timeout:3];
+                XCTAssertNil(message);
+                XCTAssertFalse(recorder.running);
+                if (success.boolValue) {
+                    recorder.allSyncComplete = YES;
+                    succeed();
+                } else {
+                    fail([NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil]);
+                }
+                [self waitForExpectations:@[shown] timeout:3];
+                XCTAssertEqual(recorder.running, success.boolValue);
+                XCTAssertEqualObjects(message, success.boolValue ? NSLocalizedString(@"tip_no_peers_connected_scan", nil)
+                                                                 : NSLocalizedString(@"tip_no_peers_connected", nil));
+            }
+        } @finally {
+            method_setImplementation(sync, original);
+            imp_removeBlock(wallet);
+        }
+    }];
 }
 
 - (void)testHotWalletNetworkRecoveryRespectsWifiAndExplicitStop {
@@ -290,6 +630,7 @@ static Class walletClass(Class cls) {
     });
     UserDefaultsUtil *defaults = [UserDefaultsUtil instance];
     BOOL previousFlag = defaults.getDownloadSpvFinish;
+    id previousSync = [NSUserDefaults.standardUserDefaults objectForKey:@"bitheri_done_sync_from_spv"];
     NSString *key = @"bitheri.mainnet.spvCheckpoint.v1";
     NSData *previousCheckpoint = [NSUserDefaults.standardUserDefaults dataForKey:key];
     [NSUserDefaults.standardUserDefaults removeObjectForKey:key];
@@ -312,6 +653,7 @@ static Class walletClass(Class cls) {
         method_setImplementation(method, original);
         imp_removeBlock(isolated);
         [defaults setDownloadSpvFinish:previousFlag];
+        [NSUserDefaults.standardUserDefaults setObject:previousSync forKey:@"bitheri_done_sync_from_spv"];
         [queue close];
     }
 }

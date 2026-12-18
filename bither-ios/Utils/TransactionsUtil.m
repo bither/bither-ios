@@ -1237,6 +1237,16 @@ static BOOL isReloading = NO;
         case ERR_TX_WAIT_CONFIRM_CODE:
             msg = [NSString stringWithFormat:NSLocalizedString(@"%@ %@ to be confirmed.", nil), [UnitUtil stringForAmount:[error.userInfo getLongLongFromDict:ERR_TX_WAIT_CONFIRM_AMOUNT]], [UnitUtil unitName]];
             break;
+#ifdef ERR_TX_INSUFFICIENT_FEE_CODE
+        case ERR_TX_INSUFFICIENT_FEE_CODE:
+            msg = NSLocalizedString(@"Send failed. You don\'t have enough coins available for transaction fee.", nil);
+            break;
+#endif
+#ifdef ERR_TX_MISSING_CHANGE_ADDRESS_CODE
+        case ERR_TX_MISSING_CHANGE_ADDRESS_CODE:
+            msg = NSLocalizedString(@"Send failed.", nil);
+            break;
+#endif
         case ERR_TX_CAN_NOT_CALCULATE_CODE:
             msg = NSLocalizedString(@"Send failed. You don\'t have enough coins available.", nil);
             break;
