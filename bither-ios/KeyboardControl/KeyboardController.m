@@ -34,12 +34,20 @@
 - (void)keyboardWasShown:(NSNotification *)aNotification {
     if (self.delegate && [self.delegate respondsToSelector:@selector(keyboardFrameChanged:)]) {
         NSDictionary *info = [aNotification userInfo];
-        CGRect frame = CGRectMake(0.0f, [[UIScreen mainScreen] bounds].size.height, 0.0f, 0.0f);
-        if ([[info allKeys] containsObject:UIKeyboardFrameEndUserInfoKey]) {
-            frame = [[info objectForKey:UIKeyboardFrameEndUserInfoKey] CGRectValue];
+        // Keyboard notifications use screen coordinates. Position the dialog in its superview.
+        UIView *container = nil;
+        if ([self.delegate isKindOfClass:UIView.class]) {
+            container = ((UIView *)self.delegate).superview;
+        } else if ([self.delegate isKindOfClass:UIViewController.class]) {
+            container = ((UIViewController *)self.delegate).viewIfLoaded;
         }
-        if (![UIApplication sharedApplication].isStatusBarHidden) {
-            frame.origin.y = frame.origin.y - [UIApplication sharedApplication].statusBarFrame.origin.y - [UIApplication sharedApplication].statusBarFrame.size.height;
+        UIScreen *screen = container.window.windowScene.screen;
+        if (!screen || ([aNotification.object isKindOfClass:UIScreen.class] && aNotification.object != screen)) return;
+        CGRect frame = CGRectMake(0, CGRectGetMaxY(container.bounds), 0, 0);
+        CGRect keyboard = [info[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+        if (![aNotification.name isEqualToString:UIKeyboardWillHideNotification] && !CGRectIsEmpty(keyboard) && !CGRectIsInfinite(keyboard)) {
+            CGRect overlap = CGRectIntersection(container.bounds, [container convertRect:keyboard fromCoordinateSpace:screen.coordinateSpace]);
+            if (!CGRectIsEmpty(overlap)) frame = overlap;
         }
         double duration = 0;
         UIViewAnimationCurve curve = UIViewAnimationCurveEaseInOut;
