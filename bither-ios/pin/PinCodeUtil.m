@@ -27,6 +27,7 @@
 
 @interface PinCodeUtil ()
 @property NSDate *backgroundDate;
+@property (nonatomic, weak) FXBlurView *backgroundBlur;
 @property (nonatomic, assign) BOOL isFirstBecomeActive;
 @end
 
@@ -47,21 +48,28 @@ static PinCodeUtil *util;
         self.isFirstBecomeActive = true;
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(resignActive) name:UIApplicationWillResignActiveNotification object:nil];
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(becomeActive) name:UIApplicationDidBecomeActiveNotification object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sceneDidActivate:) name:UISceneDidActivateNotification object:nil];
     }
     return self;
+}
+
+- (void)sceneDidActivate:(NSNotification *)notification {
+    if (notification.object == ApplicationDelegate.window.windowScene) {
+        [self becomeActive];
+    }
 }
 
 - (void)becomeActive {
     if (_isFirstBecomeActive) {
         self.isFirstBecomeActive = false;
         [FXBlurView setUpdatesDisabled];
-        __block __weak UIViewController *vc = self.topVC;
-        [self removeBlur:vc];
+        [self.backgroundBlur removeFromSuperview];
+        self.backgroundBlur = nil;
+        UIViewController *vc = self.topVC;
         if ([[UserDefaultsUtil instance] hasPinCode]) {
             if (!self.backgroundDate || [[NSDate new] timeIntervalSinceDate:self.backgroundDate] > kCausePinCodeBackgroundTime) {
                 if (![vc isKindOfClass:[PinCodeViewController class]]) {
-                    [self addBlur];
-                    UIView *blurView = vc.view.subviews[vc.view.subviews.count - 1];
+                    FXBlurView *blurView = [self addBlurToView:vc.view];
                     UIViewController *pin = [self.rootVC.storyboard instantiateViewControllerWithIdentifier:@"PinCode"];
                     __block __weak UIView *pinView = pin.view;
                     pinView.alpha = 0;
@@ -74,7 +82,6 @@ static PinCodeUtil *util;
                         [UIView animateWithDuration:0.3 animations:^{
                             pinView.alpha = 1;
                         }                completion:^(BOOL finished) {
-                            [self removeBlur:vc];
                             [blurView removeFromSuperview];
                         }];
                     }];
@@ -85,49 +92,25 @@ static PinCodeUtil *util;
 }
 
 - (void)resignActive {
-    if (![self.topVC isKindOfClass:[PinCodeViewController class]]) {
+    UIViewController *vc = self.topVC;
+    if (![vc isKindOfClass:[PinCodeViewController class]]) {
         if ([UserDefaultsUtil instance].hasPinCode) {
-            [self addBlur];
+            [self.backgroundBlur removeFromSuperview];
+            self.backgroundBlur = [self addBlurToView:vc.view];
         }
         self.backgroundDate = [NSDate new];
         self.isFirstBecomeActive = true;
     }
 }
 
-- (void)addBlur {
-    UIViewController *vc = self.topVC;
-    if ([vc isKindOfClass:[PinCodeViewController class]]) {
-        return;
-    }
-    UIView *v = vc.view;
-    if (![v.subviews[v.subviews.count - 1] isKindOfClass:[FXBlurView class]]) {
-        FXBlurView *blur = [[FXBlurView alloc] initWithFrame:CGRectMake(0, 0, v.frame.size.width, v.frame.size.height)];
-        blur.underlyingView = v;
-        blur.dynamic = NO;
-        blur.blurRadius = 20;
-        blur.tintColor = [UIColor clearColor];
-        [v addSubview:blur];
-    }
-}
-
-- (void)removeBlur:(UIViewController *)vc {
-    if (!vc) {
-        return;
-    }
-    UIView *v = vc.view;
-    NSUInteger subViewCount = v.subviews.count;
-    NSMutableArray *viewsToRemove = [NSMutableArray new];
-    for (NSInteger i = subViewCount - 1; i >= 0; i--) {
-        UIView *subView = v.subviews[i];
-        if ([subView isKindOfClass:[FXBlurView class]]) {
-            [viewsToRemove addObject:subView];
-        } else {
-            break;
-        }
-    }
-    for (UIView *v in viewsToRemove) {
-        [v removeFromSuperview];
-    }
+- (FXBlurView *)addBlurToView:(UIView *)view {
+    FXBlurView *blur = [[FXBlurView alloc] initWithFrame:view.bounds];
+    blur.underlyingView = view;
+    blur.dynamic = NO;
+    blur.blurRadius = 20;
+    blur.tintColor = [UIColor clearColor];
+    [view addSubview:blur];
+    return blur;
 }
 
 - (UIViewController *)rootVC {
