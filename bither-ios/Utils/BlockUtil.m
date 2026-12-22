@@ -121,8 +121,13 @@ static NSData *headerHash(id value) {
             return;
         }
         BTBlock *tip = self.blockChain.lastBlock;
-        if (!tip || ![[UserDefaultsUtil instance] getDownloadSpvFinish]) {
-            // A saved block can outlive an interrupted initialization. Recheck headers before wallet sync.
+        BTBlock *checkpoint = self.blockChain.spvCheckpoint;
+        BOOL atCheckpointHeight = checkpoint && tip.blockNo == checkpoint.blockNo;
+        // A failed restore also clears the download flag. Only a fresh start or an
+        // interrupted initial checkpoint save should switch back to headers only.
+        BOOL interruptedSeed = atCheckpointHeight && [tip.blockHash isEqual:checkpoint.blockHash] &&
+                ![[UserDefaultsUtil instance] getDownloadSpvFinish] && self.blockChain.getBlockCount == 1;
+        if (!tip || interruptedSeed) {
             [NSUserDefaults.standardUserDefaults setBool:NO forKey:BITHERI_DONE_SYNC_FROM_SPV];
             [[UserDefaultsUtil instance] setDownloadSpvFinish:NO];
         }
@@ -131,10 +136,10 @@ static NSData *headerHash(id value) {
 #else
         if (!tip) {
             [self downloadFromSource:SPVBlockSourceMempool request:request];
-        } else if (self.blockChain.spvCheckpoint && tip.blockNo == self.blockChain.spvCheckpoint.blockNo) {
-            [self finishDownloadingBlock:self.blockChain.spvCheckpoint];
+        } else if (atCheckpointHeight) {
+            [self finishDownloadingBlock:checkpoint];
         } else {
-            [self restoreFromTip:tip checkpoint:self.blockChain.spvCheckpoint source:SPVBlockSourceMempool];
+            [self restoreFromTip:tip checkpoint:checkpoint source:SPVBlockSourceMempool];
         }
 #endif
     });

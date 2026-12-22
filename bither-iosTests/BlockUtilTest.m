@@ -1021,15 +1021,20 @@ static Class walletClass(Class cls) {
     }
 }
 
+- (BTBlock *)blockAfterSampleBoundary {
+    BTBlock *block = [BTBlock blockWithMessage:(@"00c018202483cb1791d39852419134a112740c0c798d20ef67c000000000000000000000"
+                                                @"ff485d02f0ee946ab948aea67e0d1942867f5ee01457c8bd8712b3ac6d92e1c46ff51c6b09170217a8e28a03").hexToData];
+    block.isMain = YES;
+    block.blockNo = self.sampleBoundary.blockNo + 1;
+    return block;
+}
+
 - (void)testLegacyWalletReusesItsSQLiteBoundaryWithoutAnAPIRequest {
     [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
         BTBlock *seed = self.sampleBoundary;
         seed.isMain = YES;
         [[walletClass(BTBlockProvider.class) instance] addBlock:seed];
-        BTBlock *next = [BTBlock blockWithMessage:(@"00c018202483cb1791d39852419134a112740c0c798d20ef67c000000000000000000000"
-                                                  @"ff485d02f0ee946ab948aea67e0d1942867f5ee01457c8bd8712b3ac6d92e1c46ff51c6b09170217a8e28a03").hexToData];
-        next.isMain = YES;
-        next.blockNo = seed.blockNo + 1;
+        BTBlock *next = self.blockAfterSampleBoundary;
         [[walletClass(BTBlockProvider.class) instance] addBlock:next];
         BTBlockChain *chain = [walletClass(BTBlockChain.class) new];
         XCTAssertNil(chain.spvCheckpoint);
@@ -1044,6 +1049,54 @@ static Class walletClass(Class cls) {
         XCTAssertEqual(self.requests.count, 0u);
         XCTAssertEqual(self.successes, 1u);
     }];
+}
+
+- (void)checkRestoreRetryWithInitialSyncComplete:(BOOL)complete {
+    [self withHotPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
+            // A backup can contain just the local tip, without the checkpoint.
+            BTBlock *tip = self.blockAfterSampleBoundary;
+            [[walletClass(BTBlockProvider.class) instance] addBlock:tip];
+            [defaults setSyncBlockOnlyWifi:NO];
+            [defaults setDownloadSpvFinish:YES];
+            [NSUserDefaults.standardUserDefaults setBool:complete forKey:@"bitheri_done_sync_from_spv"];
+            recorder.readStoredSyncFlag = YES;
+            recorder.allSyncComplete = complete;
+            BlockUtil *util = [BlockUtil new];
+            util.delegate = self;
+            [util setValue:[walletClass(BTBlockChain.class) new] forKey:@"blockChain"];
+            self.responses = @[];
+            [util syncSpvBlock];
+            [self drainSPVQueue];
+            XCTAssertEqual(self.failures, 1u);
+            XCTAssertFalse(defaults.getDownloadSpvFinish);
+            XCTAssertEqual(recorder.doneSyncFromSPV, complete);
+
+            [self.requests removeAllObjects];
+            self.responses = @[@(self.sampleBoundary.blockNo + 5), @[[self mempoolBlock:self.sampleBoundary]]];
+            BTBlockChain *reopened = [walletClass(BTBlockChain.class) new];
+            [util setValue:reopened forKey:@"blockChain"];
+            [util syncSpvBlock];
+            [self drainSPVQueue];
+            XCTAssertFalse(util.syncSpvFinish);
+            XCTAssertEqual(recorder.doneSyncFromSPV, complete);
+            XCTAssertNotNil(recorder.verify);
+            if (recorder.verify) recorder.verify(YES);
+            XCTAssertTrue(util.syncSpvFinish);
+            XCTAssertEqual(recorder.doneSyncFromSPV, complete);
+            XCTAssertEqualObjects(reopened.lastBlock.blockHash, tip.blockHash);
+            XCTAssertEqualObjects(reopened.spvCheckpoint.blockHash, self.sampleBoundary.blockHash);
+            XCTAssertEqual(self.successes, 1u);
+        }];
+    }];
+}
+
+- (void)testRestoreRetryKeepsTransactionSyncForAnExistingWallet {
+    [self checkRestoreRetryWithInitialSyncComplete:YES];
+}
+
+- (void)testRestoreRetryKeepsHeaderSyncForAnUnfinishedWallet {
+    [self checkRestoreRetryWithInitialSyncComplete:NO];
 }
 
 - (void)testRestoredDatabaseWaitsForProofOfItsPersistedTip {
@@ -1065,6 +1118,7 @@ static Class walletClass(Class cls) {
         [util setValue:chain forKey:@"blockChain"];
         util.delegate = self;
         [defaults setDownloadSpvFinish:NO];
+        [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"bitheri_done_sync_from_spv"];
         BOOL wifi = defaults.getSyncBlockOnlyWifi;
         AppMode mode = [BTSettings instance].getAppMode;
         [defaults setSyncBlockOnlyWifi:NO];
@@ -1104,6 +1158,7 @@ static Class walletClass(Class cls) {
                 }
                 XCTAssertNotNil(reply);
                 XCTAssertFalse(util.syncSpvFinish);
+                XCTAssertTrue([NSUserDefaults.standardUserDefaults boolForKey:@"bitheri_done_sync_from_spv"]);
                 XCTAssertNil(chain.spvCheckpoint);
                 XCTAssertNil([NSUserDefaults.standardUserDefaults dataForKey:@"bitheri.mainnet.spvCheckpoint.v1"]);
                 XCTAssertEqual(chain.getBlockCount, 5001);
