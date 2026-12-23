@@ -325,18 +325,25 @@
 
 @implementation ChooseModeViewController (DowloadSpvDelegate)
 
-- (void)success {
+- (void)showHotWallet {
     [BlockUtil instance].delegate = nil;
     self.vHotRetry.hidden = YES;
     self.vHotProgress.hidden = NO;
     [self showHotIconWithCompletion:^{
         [self toHotView];
     }];
-    [[PeerUtil instance] startPeer];
+}
 
+- (void)success {
+    [self showHotWallet];
+    [[PeerUtil instance] startPeer];
 }
 
 - (void)error {
+    if ([BlockUtil instance].checkpointSourcesUnavailable) {
+        [self showHotWallet];
+        return;
+    }
     self.vHotRetry.hidden = NO;
     self.vHotProgress.hidden = YES;
 }

@@ -22,6 +22,7 @@
 #import "BitherApi.h"
 #import "BTAddressManager.h"
 #import "BTBlockChain.h"
+#import "BTPeerManager.h"
 #import "BTIn.h"
 #import "UnitUtil.h"
 #import "BlockchairQueryAddressUnspentApi.h"
@@ -58,7 +59,9 @@ typedef void (^TxResponseBlock)(NSArray *txs, uint32_t blockCount);
 
 static BOOL isReloading = NO;
 
-@implementation TransactionsUtil
+@implementation TransactionsUtil {
+    BTBlock *_rollbackTip;
+}
 
 + (BOOL)getIsReloading {
     return isReloading;
@@ -175,6 +178,14 @@ static BOOL isReloading = NO;
 
 #pragma mark - syncwallet from bither.net
 + (void)syncWallet:(VoidBlock)voidBlock andErrorCallBack:(ErrorHandler)errorCallback addressTxLoading:(StringBlock)addressCallback {
+    // Keep one tip for the entire address and HD history request, including fallback pages.
+    // A network pause can drain the peer queue before an old response arrives.
+    TransactionsUtil *sync = [self new];
+    BTPeerManager *manager = [BTPeerManager instance];
+    BTBlockChain *chain = [BTBlockChain instance];
+    @synchronized (manager) {
+        if (!manager.running && !manager.waitingTaskCount) sync->_rollbackTip = chain.lastBlock;
+    }
     NSMutableArray *needSyncAddresses = [NSMutableArray array];
     NSArray *allAddresses = [[BTAddressManager instance] allAddresses];
     if (allAddresses != nil && allAddresses.count > 0) {
@@ -197,10 +208,10 @@ static BOOL isReloading = NO;
     if (needSyncAddresses.count > 0) {
         isReloading = YES;
         __block int txIndex = 0;
-        [TransactionsUtil getTxs:needSyncAddresses index:txIndex callback:^{
+        [sync getTxs:needSyncAddresses index:txIndex callback:^{
             if (hdAccounts.count > 0) {
                 __block int hdTxIndex = 0;
-                [TransactionsUtil getMyTxForHDAccounts:hdAccounts index:hdTxIndex callback:^{
+                [sync getMyTxForHDAccounts:hdAccounts index:hdTxIndex callback:^{
                     isReloading = NO;
                     if (voidBlock) {
                         voidBlock();
@@ -226,7 +237,7 @@ static BOOL isReloading = NO;
     } else if (hdAccounts.count > 0) {
         isReloading = YES;
         __block int txIndex = 0;
-        [TransactionsUtil getMyTxForHDAccounts:hdAccounts index:txIndex callback:^{
+        [sync getMyTxForHDAccounts:hdAccounts index:txIndex callback:^{
             isReloading = NO;
             if (voidBlock) {
                 voidBlock();
@@ -364,7 +375,7 @@ static BOOL isReloading = NO;
     [[BitherApi instance] getTransactionApiFromBlockChain:address.address withPage:page*50 callback:nextPageBlock andErrorCallBack:errorHandler];
 }
 #pragma mark - getMyTxFromBlockChainForHDAccount
-+ (void)getMyTxForHDAccounts:(NSArray *)hdAccounts index:(int)index callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback addressTxLoading:(StringBlock)addressCallback {
+- (void)getMyTxForHDAccounts:(NSArray *)hdAccounts index:(int)index callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback addressTxLoading:(StringBlock)addressCallback {
     if (index >= hdAccounts.count) {
         if (callback) {
             callback();
@@ -373,8 +384,8 @@ static BOOL isReloading = NO;
     }
     BTHDAccount *account = hdAccounts[index];
     int hdAccountId = (int)account.getHDAccountId;
-    [TransactionsUtil getHDAccountUnspentAddresss:hdAccountId pathType:EXTERNAL_ROOT_PATH beginIndex:0 endIndex:kHDAccountMaxNoTxAddressCount lastTxIndex:-1 unusedAddressCnt:0 unspentAddresses:[NSMutableArray new] blockchairUtxos:[NSMutableArray new] callback:^{
-        [TransactionsUtil getMyTxForHDAccounts:hdAccounts index:index + 1 callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+    [self getHDAccountUnspentAddresss:hdAccountId pathType:EXTERNAL_ROOT_PATH beginIndex:0 endIndex:kHDAccountMaxNoTxAddressCount lastTxIndex:-1 unusedAddressCnt:0 unspentAddresses:[NSMutableArray new] blockchairUtxos:[NSMutableArray new] callback:^{
+        [self getMyTxForHDAccounts:hdAccounts index:index + 1 callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
     } andErrorCallBack:errorCallback addressTxLoading:addressCallback];
 }
 
@@ -403,7 +414,7 @@ static BOOL isReloading = NO;
     } andErrorCallBack:errorCallback];
 }
 
-+ (void)getHDAccountUnspentAddresss:(int)hdAccountId pathType:(PathType)pathType beginIndex:(int)beginIndex endIndex:(int)endIndex lastTxIndex:(int)lastTxIndex unusedAddressCnt:(int)unusedAddressCnt unspentAddresses:(NSMutableArray *)unspentAddresses blockchairUtxos:(NSMutableArray *)blockchairUtxos callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback addressTxLoading:(StringBlock)addressCallback {
+- (void)getHDAccountUnspentAddresss:(int)hdAccountId pathType:(PathType)pathType beginIndex:(int)beginIndex endIndex:(int)endIndex lastTxIndex:(int)lastTxIndex unusedAddressCnt:(int)unusedAddressCnt unspentAddresses:(NSMutableArray *)unspentAddresses blockchairUtxos:(NSMutableArray *)blockchairUtxos callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback addressTxLoading:(StringBlock)addressCallback {
     NSString *addressesStr = @"";
     NSMutableArray *queryAddresArray = [NSMutableArray new];
     for (int i = beginIndex; i < endIndex; i++) {
@@ -415,12 +426,12 @@ static BOOL isReloading = NO;
                 if ([addressesStr isEqualToString:@""]) {
                     PathType nextPathType = [TransactionsUtil nextPathTypeWithCurrentPathType:pathType];
                     if (nextPathType != EXTERNAL_ROOT_PATH) {
-                        [TransactionsUtil getHDAccountUnspentAddresss:hdAccountId pathType:nextPathType beginIndex:0 endIndex:kHDAccountMaxNoTxAddressCount lastTxIndex:-1 unusedAddressCnt:0 unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+                        [self getHDAccountUnspentAddresss:hdAccountId pathType:nextPathType beginIndex:0 endIndex:kHDAccountMaxNoTxAddressCount lastTxIndex:-1 unusedAddressCnt:0 unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
                     } else {
-                        [TransactionsUtil getHDAccountUnspentTxs:unspentAddresses blockchairUtxos:blockchairUtxos hdAccountId:hdAccountId callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+                        [self getHDAccountUnspentTxs:unspentAddresses blockchairUtxos:blockchairUtxos hdAccountId:hdAccountId callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
                     }
                 } else {
-                    [TransactionsUtil queryAddressUnspent:addressesStr queryAddresArray:queryAddresArray hdAccountId:hdAccountId pathType:pathType beginIndex:beginIndex endIndex:endIndex lastTxIndex:lastTxIndex unusedAddressCnt:unusedAddressCnt unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+                    [self queryAddressUnspent:addressesStr queryAddresArray:queryAddresArray hdAccountId:hdAccountId pathType:pathType beginIndex:beginIndex endIndex:endIndex lastTxIndex:lastTxIndex unusedAddressCnt:unusedAddressCnt unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
                 }
                 return;
             }
@@ -439,14 +450,14 @@ static BOOL isReloading = NO;
     }
     
     if ([addressesStr isEqualToString:@""]) {
-        [TransactionsUtil getHDAccountUnspentAddresss:hdAccountId pathType:pathType beginIndex:endIndex endIndex:endIndex + kHDAccountMaxNoTxAddressCount lastTxIndex:lastTxIndex unusedAddressCnt:unusedAddressCnt unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+        [self getHDAccountUnspentAddresss:hdAccountId pathType:pathType beginIndex:endIndex endIndex:endIndex + kHDAccountMaxNoTxAddressCount lastTxIndex:lastTxIndex unusedAddressCnt:unusedAddressCnt unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
         return;
     }
     
-    [TransactionsUtil queryAddressUnspent:addressesStr queryAddresArray:queryAddresArray hdAccountId:hdAccountId pathType:pathType beginIndex:beginIndex endIndex:endIndex lastTxIndex:lastTxIndex unusedAddressCnt:unusedAddressCnt unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+    [self queryAddressUnspent:addressesStr queryAddresArray:queryAddresArray hdAccountId:hdAccountId pathType:pathType beginIndex:beginIndex endIndex:endIndex lastTxIndex:lastTxIndex unusedAddressCnt:unusedAddressCnt unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
 }
 
-+ (void)queryAddressUnspent:(NSString *)addressesStr queryAddresArray:(NSMutableArray *)queryAddresArray hdAccountId:(int)hdAccountId pathType:(PathType)pathType beginIndex:(int)beginIndex endIndex:(int)endIndex lastTxIndex:(int)lastTxIndex unusedAddressCnt:(int)unusedAddressCnt unspentAddresses:(NSMutableArray *)unspentAddresses blockchairUtxos:(NSMutableArray *)blockchairUtxos callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback addressTxLoading:(StringBlock)addressCallback {
+- (void)queryAddressUnspent:(NSString *)addressesStr queryAddresArray:(NSMutableArray *)queryAddresArray hdAccountId:(int)hdAccountId pathType:(PathType)pathType beginIndex:(int)beginIndex endIndex:(int)endIndex lastTxIndex:(int)lastTxIndex unusedAddressCnt:(int)unusedAddressCnt unspentAddresses:(NSMutableArray *)unspentAddresses blockchairUtxos:(NSMutableArray *)blockchairUtxos callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback addressTxLoading:(StringBlock)addressCallback {
     [[BlockchairQueryAddressUnspentApi instance] queryAddressUnspent:addressesStr callback:^(NSDictionary *dict) {
         int newLastTxIndex = lastTxIndex;
         if ([[dict allKeys] containsObject:BLOCKCHAIR_UTXO]) {
@@ -475,14 +486,14 @@ static BOOL isReloading = NO;
             [queryAddresArray removeObject:hdAccountAddress];
         }
         if (newLastTxIndex + kHDAccountMaxNoTxAddressCount > endIndex) {
-            [TransactionsUtil getHDAccountUnspentAddresss:hdAccountId pathType:pathType beginIndex:endIndex endIndex:kHDAccountMaxNoTxAddressCount + newLastTxIndex lastTxIndex:newLastTxIndex unusedAddressCnt:unusedAddressCnt unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+            [self getHDAccountUnspentAddresss:hdAccountId pathType:pathType beginIndex:endIndex endIndex:kHDAccountMaxNoTxAddressCount + newLastTxIndex lastTxIndex:newLastTxIndex unusedAddressCnt:unusedAddressCnt unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
         } else {
             [[BTHDAccountAddressProvider instance] updateSyncedByHDAccountId:hdAccountId pathType:pathType index:endIndex - 1];
             PathType nextPathType = [TransactionsUtil nextPathTypeWithCurrentPathType:pathType];
             if (nextPathType != EXTERNAL_ROOT_PATH) {
-                [TransactionsUtil getHDAccountUnspentAddresss:hdAccountId pathType:nextPathType beginIndex:0 endIndex:kHDAccountMaxNoTxAddressCount lastTxIndex:-1 unusedAddressCnt:0 unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+                [self getHDAccountUnspentAddresss:hdAccountId pathType:nextPathType beginIndex:0 endIndex:kHDAccountMaxNoTxAddressCount lastTxIndex:-1 unusedAddressCnt:0 unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
             } else {
-                [TransactionsUtil getHDAccountUnspentTxs:unspentAddresses blockchairUtxos:blockchairUtxos hdAccountId:hdAccountId callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+                [self getHDAccountUnspentTxs:unspentAddresses blockchairUtxos:blockchairUtxos hdAccountId:hdAccountId callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
             }
         }
     } andErrorCallBack:^(NSError *error) {
@@ -490,14 +501,14 @@ static BOOL isReloading = NO;
         [[BitherApi instance] queryAddress:addressesStr callback:^(NSDictionary *dict) {
             if (!dict || [TransactionsUtil dataIsError:dict] || !dict[DATA] || ([dict[DATA] isKindOfClass:[NSString class]] && [dict[DATA] isEqualToString:@"null"])) {
                 if (lastTxIndex + kHDAccountMaxNoTxAddressCount > endIndex) {
-                    [TransactionsUtil getHDAccountUnspentAddresss:hdAccountId pathType:pathType beginIndex:endIndex endIndex:kHDAccountMaxNoTxAddressCount + lastTxIndex lastTxIndex:lastTxIndex unusedAddressCnt:unusedAddressCnt unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+                    [self getHDAccountUnspentAddresss:hdAccountId pathType:pathType beginIndex:endIndex endIndex:kHDAccountMaxNoTxAddressCount + lastTxIndex lastTxIndex:lastTxIndex unusedAddressCnt:unusedAddressCnt unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
                 } else {
                     [[BTHDAccountAddressProvider instance] updateSyncedByHDAccountId:hdAccountId pathType:pathType index:endIndex - 1];
                     PathType nextPathType = [TransactionsUtil nextPathTypeWithCurrentPathType:pathType];
                     if (nextPathType != EXTERNAL_ROOT_PATH) {
-                        [TransactionsUtil getHDAccountUnspentAddresss:hdAccountId pathType:nextPathType beginIndex:0 endIndex:kHDAccountMaxNoTxAddressCount lastTxIndex:-1 unusedAddressCnt:0 unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+                        [self getHDAccountUnspentAddresss:hdAccountId pathType:nextPathType beginIndex:0 endIndex:kHDAccountMaxNoTxAddressCount lastTxIndex:-1 unusedAddressCnt:0 unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
                     } else {
-                        [TransactionsUtil getHDAccountUnspentTxs:unspentAddresses blockchairUtxos:blockchairUtxos hdAccountId:hdAccountId callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+                        [self getHDAccountUnspentTxs:unspentAddresses blockchairUtxos:blockchairUtxos hdAccountId:hdAccountId callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
                     }
                 }
                 return ;
@@ -542,14 +553,14 @@ static BOOL isReloading = NO;
             }
             
             if (newLastTxIndex + kHDAccountMaxNoTxAddressCount > endIndex) {
-                [TransactionsUtil getHDAccountUnspentAddresss:hdAccountId pathType:pathType beginIndex:endIndex endIndex:kHDAccountMaxNoTxAddressCount + newLastTxIndex lastTxIndex:newLastTxIndex unusedAddressCnt:unusedAddressCnt unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+                [self getHDAccountUnspentAddresss:hdAccountId pathType:pathType beginIndex:endIndex endIndex:kHDAccountMaxNoTxAddressCount + newLastTxIndex lastTxIndex:newLastTxIndex unusedAddressCnt:unusedAddressCnt unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
             } else {
                 [[BTHDAccountAddressProvider instance] updateSyncedByHDAccountId:hdAccountId pathType:pathType index:endIndex - 1];
                 PathType nextPathType = [TransactionsUtil nextPathTypeWithCurrentPathType:pathType];
                 if (nextPathType != EXTERNAL_ROOT_PATH) {
-                    [TransactionsUtil getHDAccountUnspentAddresss:hdAccountId pathType:nextPathType beginIndex:0 endIndex:kHDAccountMaxNoTxAddressCount lastTxIndex:-1 unusedAddressCnt:0 unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+                    [self getHDAccountUnspentAddresss:hdAccountId pathType:nextPathType beginIndex:0 endIndex:kHDAccountMaxNoTxAddressCount lastTxIndex:-1 unusedAddressCnt:0 unspentAddresses:unspentAddresses blockchairUtxos:blockchairUtxos callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
                 } else {
-                    [TransactionsUtil getHDAccountUnspentTxs:unspentAddresses blockchairUtxos:blockchairUtxos hdAccountId:hdAccountId callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+                    [self getHDAccountUnspentTxs:unspentAddresses blockchairUtxos:blockchairUtxos hdAccountId:hdAccountId callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
                 }
             }
             
@@ -566,10 +577,10 @@ static BOOL isReloading = NO;
     }
 }
 
-+ (void)getHDAccountUnspentTxs:(NSMutableArray *)unspentAddresses blockchairUtxos:(NSArray *)blockchairUtxos hdAccountId:(int)hdAccountId callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback addressTxLoading:(StringBlock)addressCallback {
+- (void)getHDAccountUnspentTxs:(NSMutableArray *)unspentAddresses blockchairUtxos:(NSArray *)blockchairUtxos hdAccountId:(int)hdAccountId callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback addressTxLoading:(StringBlock)addressCallback {
     __block int index = 0;
     if (blockchairUtxos.count > 0) {
-        [TransactionsUtil getHDAccountUnspentTxForBlockchair:unspentAddresses blockchairUtxos:blockchairUtxos hdAccountId:hdAccountId callback:^{
+        [self getHDAccountUnspentTxForBlockchair:unspentAddresses blockchairUtxos:blockchairUtxos hdAccountId:hdAccountId callback:^{
             [self getHDAccountUnspentTxs:unspentAddresses blockchairUtxos:blockchairUtxos hdAccountId:hdAccountId index:index callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
         } andErrorCallBack:errorCallback];
     } else {
@@ -577,7 +588,7 @@ static BOOL isReloading = NO;
     }
 }
 
-+ (void)getHDAccountUnspentTxs:(NSMutableArray *)unspentAddresses blockchairUtxos:(NSArray *)blockchairUtxos hdAccountId:(int)hdAccountId index:(int)index callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback addressTxLoading:(StringBlock)addressCallback {
+- (void)getHDAccountUnspentTxs:(NSMutableArray *)unspentAddresses blockchairUtxos:(NSArray *)blockchairUtxos hdAccountId:(int)hdAccountId index:(int)index callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback addressTxLoading:(StringBlock)addressCallback {
     if (index >= unspentAddresses.count) {
         if (callback) {
             callback();
@@ -587,12 +598,27 @@ static BOOL isReloading = NO;
     BTHDAccountAddress *address = unspentAddresses[index];
     addressCallback(address.address);
     index++;
-    [TransactionsUtil getUnspentTxForHDAccountAddress:address callback:^{
+    [self getUnspentTxForHDAccountAddress:address callback:^{
         [self getHDAccountUnspentTxs:unspentAddresses blockchairUtxos:blockchairUtxos hdAccountId:hdAccountId index:index callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
     } andErrorCallBack:errorCallback];
 }
 
-+ (void)getUnspentTxForHDAccountAddress:(BTHDAccountAddress *)address callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback {
+- (void)rollbackAfterUnspentSyncIfNeeded:(uint32_t)blockCount {
+    if (!_rollbackTip) return;
+    BTPeerManager *manager = [BTPeerManager instance];
+    BTBlockChain *chain = [BTBlockChain instance];
+    // Share start/stop's lock so a peer session cannot start during a rollback.
+    @synchronized (manager) {
+        // stop clears running before the last queued block write has finished.
+        if (manager.running || manager.waitingTaskCount || chain.lastBlock != _rollbackTip) return;
+        uint32_t storeHeight = _rollbackTip.blockNo;
+        if (blockCount < storeHeight && storeHeight - blockCount < 100) {
+            if ([chain rollbackBlock:blockCount]) _rollbackTip = chain.lastBlock;
+        }
+    }
+}
+
+- (void)getUnspentTxForHDAccountAddress:(BTHDAccountAddress *)address callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback {
     __block int page = 1;
     ErrorHandler errorHandler = ^(NSError *error) {
         if (errorCallback) {
@@ -616,10 +642,7 @@ static BOOL isReloading = NO;
                 [[BitherApi instance] queryAddressUnspent:address.address withPage:page callback:nextPageBlock andErrorCallBack:errorHandler];
             } else {
                 nextPageBlock = nil;
-                uint32_t storeHeight = [[BTBlockChain instance] lastBlock].blockNo;
-                if (blockCount < storeHeight && storeHeight - blockCount < 100) {
-                    [[BTBlockChain instance] rollbackBlock:(uint32_t) blockCount];
-                }
+                [self rollbackAfterUnspentSyncIfNeeded:blockCount];
                 
                 [TransactionsUtil updateHdAccountAddress:address hasTx:true];
                 [[NSNotificationCenter defaultCenter] postNotificationName:kHDAccountPaymentAddressChangedNotification object:[[BTAddressManager instance] getHDAccountByHDAccountId:address.hdAccountId].address userInfo:@{kHDAccountPaymentAddressChangedNotificationFirstAdding : @(NO)}];
@@ -634,7 +657,7 @@ static BOOL isReloading = NO;
     [[BitherApi instance] queryAddressUnspent:address.address withPage:page callback:nextPageBlock andErrorCallBack:errorHandler];
 }
 
-+ (void)getUnspentTxForBlockchair:(NSArray *)blockchairUtxos address:(BTAddress *)address callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback {
+- (void)getUnspentTxForBlockchair:(NSArray *)blockchairUtxos address:(BTAddress *)address callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback {
     if (blockchairUtxos.count == 0) {
         [address setIsSyncComplete:YES];
         [address updateSyncComplete];
@@ -663,10 +686,7 @@ static BOOL isReloading = NO;
             [TransactionsUtil getUnspentTransactionsForBlockchair:blockchairUtxos beginIndex:beginIndex endIndex:endIndex blockCount:blockCount utxoAddresses:utxoAddresses callback:nextPageBlock andErrorCallBack:errorHandler];
         } else {
             nextPageBlock = nil;
-            uint32_t storeHeight = [[BTBlockChain instance] lastBlock].blockNo;
-            if (blockCount < storeHeight && storeHeight - blockCount < 100) {
-                [[BTBlockChain instance] rollbackBlock:(uint32_t) blockCount];
-            }
+            [self rollbackAfterUnspentSyncIfNeeded:blockCount];
             
             [address setIsSyncComplete:YES];
             [address updateSyncComplete];
@@ -680,7 +700,7 @@ static BOOL isReloading = NO;
     [TransactionsUtil getUnspentTransactionsForBlockchair:blockchairUtxos beginIndex:beginIndex endIndex:endIndex blockCount:blockCount utxoAddresses:utxoAddresses callback:nextPageBlock andErrorCallBack:errorHandler];
 }
 
-+ (void)getHDAccountUnspentTxForBlockchair:(NSMutableArray *)unspentAddresses blockchairUtxos:(NSArray *)blockchairUtxos hdAccountId:(int)hdAccountId callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback {
+- (void)getHDAccountUnspentTxForBlockchair:(NSMutableArray *)unspentAddresses blockchairUtxos:(NSArray *)blockchairUtxos hdAccountId:(int)hdAccountId callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback {
     __block NSUInteger beginIndex = 0;
     __block NSUInteger endIndex = blockchairUtxos.count > 1 ? 1 : blockchairUtxos.count;
     __block uint32_t blockCount = 0;
@@ -700,10 +720,7 @@ static BOOL isReloading = NO;
             [TransactionsUtil getUnspentTransactionsForBlockchair:blockchairUtxos beginIndex:beginIndex endIndex:endIndex blockCount:blockCount utxoAddresses:utxoAddresses callback:nextPageBlock andErrorCallBack:errorHandler];
         } else {
             nextPageBlock = nil;
-            uint32_t storeHeight = [[BTBlockChain instance] lastBlock].blockNo;
-            if (blockCount < storeHeight && storeHeight - blockCount < 100) {
-                [[BTBlockChain instance] rollbackBlock:(uint32_t) blockCount];
-            }
+            [self rollbackAfterUnspentSyncIfNeeded:blockCount];
             
             for (long i = unspentAddresses.count - 1; i >= 0; i--) {
                 BTHDAccountAddress *address = unspentAddresses[i];
@@ -873,7 +890,7 @@ static BOOL isReloading = NO;
     [[BitherApi instance] getTransactionApiFromBlockChain:address.address withPage:page*50 callback:nextPageBlock andErrorCallBack:errorHandler];
 }
 #pragma mark - getTxsFrom bither.net
-+ (void)getTxs:(NSArray *)addresses index:(int)index callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback addressTxLoading:(StringBlock)addressCallback {
+- (void)getTxs:(NSArray *)addresses index:(int)index callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback addressTxLoading:(StringBlock)addressCallback {
     if (index >= addresses.count) {
         if (callback) {
             callback();
@@ -894,17 +911,17 @@ static BOOL isReloading = NO;
                 [blockchairUtxos addObject:utxoJson];
             }
         }
-        [TransactionsUtil getUnspentTxForBlockchair:blockchairUtxos address:address callback:^{
-            [TransactionsUtil getTxs:addresses index:index + 1 callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+        [self getUnspentTxForBlockchair:blockchairUtxos address:address callback:^{
+            [self getTxs:addresses index:index + 1 callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
         } andErrorCallBack:errorCallback];
     } andErrorCallBack:^(NSError *error) {
-        [TransactionsUtil getUnspentTxs:address callback:^{
-            [TransactionsUtil getTxs:addresses index:index + 1 callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
+        [self getUnspentTxs:address callback:^{
+            [self getTxs:addresses index:index + 1 callback:callback andErrorCallBack:errorCallback addressTxLoading:addressCallback];
         } andErrorCallBack:errorCallback];
     }];
 }
 
-+ (void)getUnspentTxs:(BTAddress *)address callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback {
+- (void)getUnspentTxs:(BTAddress *)address callback:(VoidBlock)callback andErrorCallBack:(ErrorHandler)errorCallback {
     __block int page = 1;
     
     ErrorHandler errorHandler = ^(NSError *error) {
@@ -929,10 +946,7 @@ static BOOL isReloading = NO;
                 [[BitherApi instance] queryAddressUnspent:address.address withPage:page callback:nextPageBlock andErrorCallBack:errorHandler];
             } else {
                 nextPageBlock = nil;
-                uint32_t storeHeight = [[BTBlockChain instance] lastBlock].blockNo;
-                if (blockCount < storeHeight && storeHeight - blockCount < 100) {
-                    [[BTBlockChain instance] rollbackBlock:(uint32_t) blockCount];
-                }
+                [self rollbackAfterUnspentSyncIfNeeded:blockCount];
                 
                 [address setIsSyncComplete:YES];
                 [address updateSyncComplete];

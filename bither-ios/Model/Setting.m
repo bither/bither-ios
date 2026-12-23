@@ -323,8 +323,14 @@ static Setting *ApiConfigSetting;
 
         [setting setResult:^(NSDictionary *dict) {
             if ([[dict allKeys] containsObject:SETTING_VALUE]) {
-                [[UserDefaultsUtil instance] setSyncBlockOnlyWifi:[dict getBoolFromDict:SETTING_VALUE]];
-                [[PeerUtil instance] startPeer];
+                BOOL wifiOnly = [dict getBoolFromDict:SETTING_VALUE];
+                [[UserDefaultsUtil instance] setSyncBlockOnlyWifi:wifiOnly];
+                PeerUtil *peers = [PeerUtil instance];
+                if (peers.explicitlyStopped) return;
+                // Changing the preference alone does not trigger Reachability.
+                NetworkStatus status = [Reachability reachabilityForInternetConnection].currentReachabilityStatus;
+                if (wifiOnly && status != ReachableViaWiFi) [peers networkChanged:status];
+                else [peers startPeer];
             }
         }];
         __block Setting *sself = setting;

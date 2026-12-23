@@ -21,6 +21,7 @@
 #import "IOS7ContainerViewController.h"
 #import "KeyUtil.h"
 #import "PeerUtil.h"
+#import "BlockUtil.h"
 #import "HotAddressTabButton.h"
 #import "BTPeerManager.h"
 #import "BTAddressManager.h"
@@ -112,7 +113,8 @@
     
     [self.navigationController setNavigationBarHidden:YES animated:NO];
     [self showAlert:self.syncAlert];
-    if (![[BTPeerManager instance] connected]) {
+    // The launch screen already exhausted the sources. Retry on network change or resume.
+    if (![[BTPeerManager instance] connected] && ![BlockUtil instance].checkpointSourcesUnavailable) {
         [[PeerUtil instance] startPeer];
     }
     [self.tabAddress balanceChanged];

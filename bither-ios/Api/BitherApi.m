@@ -63,6 +63,11 @@ static BitherApi *piApi;
 }
 
 - (void)getSpvBlockFromSource:(SPVBlockSource)source height:(uint32_t)height completion:(DictResponseBlock)callback {
+    [self getSpvBlockFromSource:source height:height shouldContinue:nil completion:callback];
+}
+
+- (void)getSpvBlockFromSource:(SPVBlockSource)source height:(uint32_t)height
+               shouldContinue:(BOOL (^)(void))shouldContinue completion:(DictResponseBlock)callback {
     if ([BTSettings instance].getAppMode == COLD) {
         callback(nil);
         return;
@@ -85,6 +90,8 @@ static BitherApi *piApi;
 
     if (!height) {
         [self getSPVJSON:tipURL completion:^(id json) {
+            // The follow-up block request can outlive a network change or an explicit stop.
+            if (shouldContinue && !shouldContinue()) return;
             id tip = source == SPVBlockSourceMempool ? json : [json isKindOfClass:NSDictionary.class] ? json[@"height"] : nil;
             const int confirmations = 6;
             if (![tip isKindOfClass:NSNumber.class] || ![tip isEqual:@([tip intValue])] ||

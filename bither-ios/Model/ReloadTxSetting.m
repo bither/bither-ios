@@ -20,6 +20,7 @@
 #import "ReloadTxSetting.h"
 #import "DialogProgress.h"
 #import "PeerUtil.h"
+#import "BTPeerManager.h"
 #import "BTAddressManager.h"
 #import "BTTxProvider.h"
 #import "DialogAlert.h"
@@ -33,6 +34,10 @@
 
 static double reloadTime;
 static Setting *reloadTxsSetting;
+
+@interface BTPeerManager (Reload)
+- (void)afterPendingPeerTasks:(dispatch_block_t)completion;
+@end
 
 @implementation ReloadTxSetting
 
@@ -59,14 +64,22 @@ static Setting *reloadTxsSetting;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         reloadTime = [[NSDate new] timeIntervalSince1970];
         [[PeerUtil instance] stopPeer];
-        for (BTAddress *address in [[BTAddressManager instance] allAddresses]) {
-            [address setIsSyncComplete:NO];
-            [address updateSyncComplete];
-        }
-        [[BTTxProvider instance] clearAllTx];
-        [[BTHDAccountAddressProvider instance] setSyncedAllNotComplete];
-        [self syncWallet:dialogProgrees];
+        BTPeerManager *manager = [BTPeerManager instance];
+        // stop returns before the last block write and disconnect have finished.
+        if (manager.waitingTaskCount && [manager respondsToSelector:@selector(afterPendingPeerTasks:)]) {
+            [manager afterPendingPeerTasks:^{ [self reloadAfterStop:dialogProgrees]; }];
+        } else [self reloadAfterStop:dialogProgrees];
     });
+}
+
+- (void)reloadAfterStop:(DialogProgress *)dialogProgrees {
+    for (BTAddress *address in [[BTAddressManager instance] allAddresses]) {
+        [address setIsSyncComplete:NO];
+        [address updateSyncComplete];
+    }
+    [[BTTxProvider instance] clearAllTx];
+    [[BTHDAccountAddressProvider instance] setSyncedAllNotComplete];
+    [self syncWallet:dialogProgrees];
 }
 
 - (void)syncWallet:(DialogProgress *)dialogProgrees {

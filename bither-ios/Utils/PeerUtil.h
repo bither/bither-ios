@@ -21,16 +21,20 @@
 #import "Reachability.h"
 
 @interface PeerUtil : NSObject
+@property(atomic, readonly) BOOL explicitlyStopped;
 + (PeerUtil *)instance;
 
 - (void)startPeer;
 // Repeated send taps share startup and only the latest banner is needed.
 - (void)ensurePeerConnectionWithCompletion:(VoidBlock)completion;
 - (void)spvInitializationFinished:(BOOL)success;
+- (void)waitForSPVRestoreNetwork;
 - (void)networkChanged:(NetworkStatus)status;
 - (void)clearPeerAndRestart;
 
 - (void)stopPeer;
+- (void)stopPeerAfterBackgroundFetch;
+- (void)resumeAfterBackgroundFetch;
 
 
 @end

@@ -36,6 +36,8 @@ typedef NS_ENUM(NSUInteger, SPVBlockSource) {
 + (BitherApi *)instance;
 
 - (void)getSpvBlockFromSource:(SPVBlockSource)source height:(uint32_t)height completion:(DictResponseBlock)callback;
+- (void)getSpvBlockFromSource:(SPVBlockSource)source height:(uint32_t)height
+               shouldContinue:(BOOL (^)(void))shouldContinue completion:(DictResponseBlock)callback;
 
 - (void)getInSignaturesApi:(NSString *)address fromBlock:(int)blockNo callback:(IdResponseBlock)callback andErrorCallBack:(ErrorHandler)errorCallback;
 //blockchain-api

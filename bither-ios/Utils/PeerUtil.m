@@ -19,6 +19,7 @@
 #import "PeerUtil.h"
 #import "TransactionsUtil.h"
 #import "BTAddressManager.h"
+#import "BTDatabaseManager.h"
 #import "BitherApi.h"
 #import "BTBlockChain.h"
 #import "BTPeerManager.h"
@@ -31,8 +32,10 @@ static PeerUtil *peerUtil;
 @interface PeerUtil ()
 @property(nonatomic) BOOL waitingForNetwork;
 @property(nonatomic) BOOL observingInitialSync;
-@property(atomic) BOOL explicitlyStopped;
+@property(atomic, readwrite) BOOL explicitlyStopped;
+@property(nonatomic) BOOL stoppedAfterFetch;
 @property(nonatomic) BOOL syncingWallet;
+@property(nonatomic, strong) NSObject *pendingHDCheck;
 @property(nonatomic, copy) VoidBlock pendingSendCheck;
 @end
 
@@ -60,6 +63,13 @@ static PeerUtil *peerUtil;
 - (void)startPeer {
     self.explicitlyStopped = NO;
     [self continuePeerStartup];
+}
+
+- (void)waitForSPVRestoreNetwork {
+    @synchronized (self) {
+        if (!self.explicitlyStopped) self.waitingForNetwork = YES;
+        [self finishSendCheck];
+    }
 }
 
 - (void)spvInitializationFinished:(BOOL)success {
@@ -132,7 +142,8 @@ static PeerUtil *peerUtil;
             [self finishSendCheck];
             return;
         }
-        [self connectPeerOnNetwork:[Reachability reachabilityForInternetConnection].currentReachabilityStatus];
+        [self connectPeerOnNetwork:[Reachability reachabilityForInternetConnection].currentReachabilityStatus
+                        resumeOnly:NO walletSynced:nil];
     }
 }
 
@@ -158,10 +169,58 @@ static PeerUtil *peerUtil;
     }
 }
 
-- (void)connectPeerOnNetwork:(NetworkStatus)status {
+- (void)checkHDWalletBeforeConnecting:(BTAddressManager *)wallet {
+    NSObject *request = [NSObject new];
+    self.pendingHDCheck = request;
+    self.waitingForNetwork = YES;
+    BTHDAccount *hot = wallet.hdAccountHot, *monitored = wallet.hdAccountMonitored;
+    FMDatabaseQueue *queue = [[BTDatabaseManager instance] getTxDbQueue];
+    // Reachability runs on main. Never wait for the transaction queue while holding PeerUtil.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        __block NSNumber *synced = nil;
+        [queue inDatabase:^(FMDatabase *db) {
+            FMResultSet *rows = [db executeQuery:@"select not exists (select 1 from hd_account_addresses "
+                                 "where is_synced=0 and hd_account_id in (?,?))",
+                                 hot ? @(hot.getHDAccountId) : NSNull.null,
+                                 monitored ? @(monitored.getHDAccountId) : NSNull.null];
+            if ([rows next]) synced = @([rows boolForColumnIndex:0]);
+            [rows close];
+        }];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @synchronized (self) {
+                if (request != self.pendingHDCheck) return;
+                self.pendingHDCheck = nil;
+                // A failed read is not evidence of completion. Allow the next network/start event to retry.
+                if (!synced || !wallet.isReady || self.explicitlyStopped || [BTSettings instance].getAppMode != HOT ||
+                    wallet.hdAccountHot != hot || wallet.hdAccountMonitored != monitored) {
+                    [self finishSendCheck];
+                    return;
+                }
+                for (BTAddress *address in wallet.allAddresses) {
+                    if (!address.isSyncComplete) { synced = @NO; break; }
+                }
+                [self connectPeerOnNetwork:[Reachability reachabilityForInternetConnection].currentReachabilityStatus
+                                resumeOnly:NO walletSynced:synced];
+            }
+        });
+    });
+}
+
+- (void)connectPeerOnNetwork:(NetworkStatus)status resumeOnly:(BOOL)resumeOnly walletSynced:(NSNumber *)synced {
+    self.pendingHDCheck = nil;
     BTPeerManager *peerManager = [BTPeerManager instance];
     BOOL allowed = status == ReachableViaWiFi ||
             (status == ReachableViaWWAN && ![[UserDefaultsUtil instance] getSyncBlockOnlyWifi]);
+    // A foreground retry may already be proving the tip before the network notification arrives.
+    if (!allowed && !self.explicitlyStopped && [[BlockUtil instance] interruptSPVRestore]) {
+        self.waitingForNetwork = YES;
+        // Cancel the independent proof before any further wallet/database checks.
+        [peerManager stop];
+        [self finishSendCheck];
+        return;
+    }
+    // Import and transaction reload stop the manager explicitly. Only resume network pauses.
+    if (resumeOnly && !peerManager.running && !self.waitingForNetwork) return;
     // A network change can arrive after the send callback, while discovery is still running.
     if (allowed && (peerManager.connected || peerManager.running)) {
         self.waitingForNetwork = NO;
@@ -173,14 +232,21 @@ static PeerUtil *peerUtil;
     // Initial headers precede wallet sync, but use the same network policy.
     BOOL initialSync = !peerManager.doneSyncFromSPV;
     BOOL ready = [[BlockUtil instance] syncSpvFinish];
-    self.waitingForNetwork = ready && !allowed;
+    // Repeated offline notifications and send attempts must retain a paused restore.
+    BOOL wasWaiting = self.waitingForNetwork;
+    self.waitingForNetwork = (ready || wasWaiting) && !allowed;
     if (!ready || !allowed) {
-        [peerManager stop];
-        if (allowed && self.pendingSendCheck) {
+        // An allowed send retry can share a proof already running before manager startup.
+        if (!allowed) [peerManager stop];
+        if (allowed && (wasWaiting || self.pendingSendCheck)) {
             [[BlockUtil instance] syncSpvBlock];
             return;
         }
-    } else if (!initialSync && ![[BTAddressManager instance] allSyncComplete]) {
+    } else if (!initialSync && !synced &&
+               ([BTAddressManager instance].hasHDAccountHot || [BTAddressManager instance].hasHDAccountMonitored)) {
+        [self checkHDWalletBeforeConnecting:[BTAddressManager instance]];
+        return;
+    } else if (!initialSync && !(synced ? synced.boolValue : [BTAddressManager instance].allSyncComplete)) {
         // A manual reset may still need the wallet-sync step before peers can start.
         [peerManager stop];
         if (self.syncingWallet) return;
@@ -201,21 +267,40 @@ static PeerUtil *peerUtil;
 - (void)networkChanged:(NetworkStatus)status {
     @synchronized (self) {
         if ([BTSettings instance].getAppMode != HOT) return;
-        BTPeerManager *manager = [BTPeerManager instance];
-        // Import and transaction reload stop the manager explicitly. Only resume network pauses.
-        if (!manager.running && !self.waitingForNetwork) return;
-        [self connectPeerOnNetwork:status];
+        [self connectPeerOnNetwork:status resumeOnly:YES walletSynced:nil];
     }
 }
 
 - (void)stopPeer {
+    [self stopPeerForFetch:NO];
+}
+
+- (void)stopPeerAfterBackgroundFetch {
+    [self stopPeerForFetch:YES];
+}
+
+- (void)stopPeerForFetch:(BOOL)fetch {
     @synchronized (self) {
+        // A late fetch timeout must not turn an import or reload stop into a resumable one.
+        if (!fetch || !self.explicitlyStopped) self.stoppedAfterFetch = fetch;
         self.explicitlyStopped = YES;
+        self.pendingHDCheck = nil;
         self.waitingForNetwork = NO;
+        [[BlockUtil instance] interruptSPVRestore];
         [[BTPeerManager instance] stop];
         [self finishSendCheck];
     }
 }
 
+- (void)resumeAfterBackgroundFetch {
+    @synchronized (self) {
+        if (!self.stoppedAfterFetch || !self.explicitlyStopped) return;
+        self.stoppedAfterFetch = NO;
+        self.explicitlyStopped = NO;
+    }
+    // The first scene may have already tried to start SPV while the fetch stop was active.
+    BlockUtil *blocks = [BlockUtil instance];
+    if (blocks.delegate) [blocks syncSpvBlock];
+}
 
 @end

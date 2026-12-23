@@ -132,7 +132,9 @@ static StatusBarNotificationWindow *notificationWindow;
     if (![[BTSettings instance] needChooseMode]) {
         IOS7ContainerViewController *container = [[IOS7ContainerViewController alloc] init];
         BOOL isNoNetwork = ![NetworkUtil isEnableWIFI] && ![NetworkUtil isEnable3G];
-        if ([[BTSettings instance] getAppMode] == HOT && ([[BlockUtil instance] syncSpvFinish] || isNoNetwork)) {
+        if ([[BTSettings instance] getAppMode] == HOT && ([[BlockUtil instance] canOpenHotWallet] || isNoNetwork)) {
+            // Once the launch screen is replaced, verification must resume peer startup directly.
+            [BlockUtil instance].delegate = nil;
             container.controller = [storyboard instantiateViewControllerWithIdentifier:@"BitherHot"];
             self.window.rootViewController = container;
         }
@@ -288,7 +290,7 @@ static StatusBarNotificationWindow *notificationWindow;
 - (void)stopPeerWithFetch {
     UIApplicationState state = [UIApplication sharedApplication].applicationState;
     if (state == UIApplicationStateBackground) {
-        [[PeerUtil instance] stopPeer];
+        [[PeerUtil instance] stopPeerAfterBackgroundFetch];
     }
 }
 
@@ -447,6 +449,9 @@ static StatusBarNotificationWindow *notificationWindow;
     if (self.resumingWallet) {
         self.resumingWallet = NO;
         [ApplicationDelegate resumeWallet];
+    } else if ([BTSettings instance].getAppMode == HOT) {
+        // A background fetch can finish before the first scene is connected.
+        [[PeerUtil instance] resumeAfterBackgroundFetch];
     }
 }
 

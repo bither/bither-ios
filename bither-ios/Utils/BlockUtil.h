@@ -42,8 +42,12 @@
 
 - (void)syncSpvBlock;
 - (void)syncSpvBlockAfterPeerReset:(BOOL)reset;
+- (BOOL)interruptSPVRestore;
 
 - (BOOL)syncSpvFinish;
+// Viewing an initialized wallet does not imply that peers can start.
+- (BOOL)canOpenHotWallet;
+- (BOOL)checkpointSourcesUnavailable;
 
 
 @end
