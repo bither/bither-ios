@@ -21,6 +21,7 @@
 #import "QRCodeTxTransport.h"
 #import "ScanQrCodeTransportViewController.h"
 #import "StringUtil.h"
+#import "TransactionsUtil.h"
 #import "HDAccountMonitoredSendViewController.h"
 #import <Bitheri/BTHDAccount.h>
 #import <Bitheri/BTIn.h>
@@ -138,6 +139,62 @@
     tx.txLockTime = 1;
     XCTAssertFalse([screen verifyColdSignature:legacy forInput:tx.ins[0] segwitKey:nil]);
     XCTAssertFalse([screen verifyColdSignature:witness forInput:tx.ins[1] segwitKey:key]);
+}
+
+- (void)testLegacyColdSignaturesMustMatchEveryPreviousOutput {
+    BTKey *first = [[BTBIP32Key alloc] initWithSeed:[NSMutableData dataWithLength:32]].key;
+    BTKey *second = [BTKey keyWithSecret:first.publicKey.SHA256_2 compressed:NO];
+    XCTAssertEqual(first.publicKey.length, 33u);
+    XCTAssertEqual(second.publicKey.length, 65u);
+    BTTx *tx = [BTTx new];
+    [tx addInputHash:first.publicKey.SHA256_2 index:0 script:first.getRedeemScript];
+    [tx addInputHash:second.publicKey.SHA256_2 index:1 script:second.getRedeemScript];
+    [tx addOutputAddress:first.address amount:10000];
+
+    // Each reply is valid for the signer's own script, even if it belongs to the wrong input.
+    NSData *(^reply)(NSUInteger, BTKey *) = ^NSData *(NSUInteger index, BTKey *key) {
+        NSData *hash = [tx hashForSignature:index connectedScript:key.getRedeemScript sigHashType:SIG_HASH_ALL];
+        NSMutableData *data = [NSMutableData data];
+        [data appendScriptPushData:[BTHDAccountUtil getSign:key unsignedHash:hash]];
+        [data appendScriptPushData:key.publicKey];
+        return data;
+    };
+    NSData *signature = reply(0, first);
+    XCTAssertFalse([TransactionsUtil signLegacyTransaction:tx withColdSignatures:@[signature]]);
+    NSArray *wrong = @[signature, reply(1, first)];
+    XCTAssertFalse([TransactionsUtil signLegacyTransaction:tx withColdSignatures:wrong]);
+    BTIn *input = tx.ins[1];
+    XCTAssertEqualObjects(input.inScript, second.getRedeemScript);
+    XCTAssertNil([tx.ins[0] inSignature]);
+    XCTAssertNil(input.inSignature);
+
+    NSArray *valid = @[signature, reply(1, second)];
+    XCTAssertTrue([TransactionsUtil signLegacyTransaction:tx withColdSignatures:valid]);
+    XCTAssertTrue(tx.isSigned);
+}
+
+- (void)testLegacyColdSignatureRequiresOriginalScriptAndValidSignature {
+    BTKey *key = [[BTBIP32Key alloc] initWithSeed:[NSMutableData dataWithLength:32]].key;
+    BTTx *tx = [BTTx new];
+    [tx addInputHash:key.publicKey.SHA256_2 index:0 script:key.getRedeemScript];
+    [tx addOutputAddress:key.address amount:10000];
+    BTIn *input = tx.ins.firstObject;
+    NSMutableData *reply = [NSMutableData data];
+    [reply appendScriptPushData:[BTHDAccountUtil getSign:key unsignedHash:[tx getUnsignedInHashesForIn:input]]];
+    [reply appendScriptPushData:key.publicKey];
+
+    input.inScript = nil;
+    XCTAssertFalse([TransactionsUtil signLegacyTransaction:tx withColdSignatures:@[reply]]);
+    XCTAssertNil(input.inScript);
+    input.inScript = key.getRedeemScript;
+    NSData *truncated = [reply subdataWithRange:NSMakeRange(0, reply.length - 1)];
+    XCTAssertFalse([TransactionsUtil signLegacyTransaction:tx withColdSignatures:@[truncated]]);
+    NSMutableData *extra = reply.mutableCopy;
+    [extra appendUInt8:0];
+    XCTAssertFalse([TransactionsUtil signLegacyTransaction:tx withColdSignatures:@[extra]]);
+    XCTAssertNil(input.inSignature);
+    [tx addOutputAddress:key.address amount:546];
+    XCTAssertFalse([TransactionsUtil signLegacyTransaction:tx withColdSignatures:@[reply]]);
 }
 
 - (void)testMixedTransactionChecksLegacySignatureAndPreviousOutput {

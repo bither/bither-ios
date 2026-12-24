@@ -344,7 +344,7 @@
                 }
             }
             if(success){
-                success = [self.tx signWithSignatures:sigs];
+                success = [TransactionsUtil signLegacyTransaction:self.tx withColdSignatures:sigs];
             }
             if (success) {
                 [dp showInWindow:self.view.window completion:^{

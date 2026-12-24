@@ -477,7 +477,7 @@ static BOOL isCanonicalWitnessSignature(const uint8_t *signature, NSUInteger len
                     self.tx.witnesses = witnesses;
                     success = [self.tx signWithSignatures:signatures];
                 } else {
-                    success = [self.tx signWithSignatures:sigs];
+                    success = [TransactionsUtil signLegacyTransaction:self.tx withColdSignatures:sigs];
                 }
             }
             if (success) {

@@ -30,6 +30,8 @@
 
 + (NSString *)getCompleteTxForError:(NSError *)error;
 
++ (BOOL)signLegacyTransaction:(BTTx *)tx withColdSignatures:(NSArray<NSData *> *)signatures;
+
 + (BOOL)getIsReloading;
 
 @end

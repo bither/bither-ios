@@ -63,6 +63,24 @@ static BOOL isReloading = NO;
     BTBlock *_rollbackTip;
 }
 
++ (BOOL)signLegacyTransaction:(BTTx *)tx withColdSignatures:(NSArray<NSData *> *)signatures {
+    if (tx.isSegwitAddress || !signatures.count || signatures.count != tx.ins.count) return NO;
+
+    // Bitheri rebuilds inScript from the reply. Check every original P2PKH output first.
+    for (NSUInteger i = 0; i < signatures.count; i++) {
+        // The signature and public key each have a one-byte push length.
+        NSArray<NSData *> *parts = signatures[i].scriptDataElements;
+        if (parts.count != 2 || parts[0].length + parts[1].length + 2 != signatures[i].length) return NO;
+        NSData *pubKey = parts[1];
+        if (pubKey.length != 33 && pubKey.length != 65) return NO;
+        NSMutableData *script = [NSMutableData data];
+        [script appendScriptPubKeyForHash:pubKey.hash160];
+        BTIn *input = tx.ins[i];
+        if (![script isEqualToData:input.inScript]) return NO;
+    }
+    return [tx signWithSignatures:signatures];
+}
+
 + (BOOL)getIsReloading {
     return isReloading;
 }
