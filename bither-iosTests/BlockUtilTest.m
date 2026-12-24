@@ -92,7 +92,6 @@ static Class walletClass(Class cls) {
 @end
 
 @interface PeerRestartRecorder : NSObject
-@property(copy) void (^drain)(VoidBlock);
 @property int waitingTaskCount;
 @property(copy) NSArray *allAddresses;
 @property(strong) NSMutableArray *events;
@@ -141,9 +140,17 @@ static Class walletClass(Class cls) {
 - (BOOL)interruptSPVRestore { return NO; }
 - (void)start { self.running = YES; [self.events addObject:@"start"]; }
 - (void)stop { self.running = self.connected = NO; [self.events addObject:@"stop"]; }
-- (void)afterPendingPeerTasks:(VoidBlock)completion { self.drain(completion); }
 - (void)spvInitializationFinished:(BOOL)success { [self.events addObject:success ? @"resume" : @"failed"]; }
 @end
+
+typedef NS_ENUM(NSUInteger, HistoryScenario) {
+    HistoryConnected,
+    HistoryPaused,
+    HistoryPausedWithHD,
+    HistoryPendingWrite,
+    HistoryAdvancedTip,
+    HistoryManualReload
+};
 
 @interface HistoryTestAddress : BTAddress
 @property NSUInteger imported;
@@ -676,8 +683,21 @@ static Class walletClass(Class cls) {
                 [self waitForExpectations:@[paused] timeout:3];
                 XCTAssertFalse(recorder.running);
                 recorder.currentReachabilityStatus = ReachableViaWiFi;
+                // A busy FMDB queue must not block the reachability callback on main.
+                XCTestExpectation *busy = [self expectationWithDescription:@"transaction queue occupied"];
+                dispatch_semaphore_t release = dispatch_semaphore_create(0);
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    [queue inDatabase:^(FMDatabase *db) {
+                        [busy fulfill];
+                        long result = dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+                        XCTAssertEqual(result, 0L, @"Network recovery waited on the transaction queue");
+                    }];
+                });
+                [self waitForExpectations:@[busy] timeout:3];
                 XCTestExpectation *started = [self keyValueObservingExpectationForObject:recorder keyPath:@"running" expectedValue:@YES];
                 [peers networkChanged:ReachableViaWiFi];
+                XCTAssertFalse(recorder.running);
+                dispatch_semaphore_signal(release);
                 [self waitForExpectations:@[started] timeout:3];
                 XCTAssertTrue(recorder.running);
                 [peers networkChanged:NotReachable];
@@ -880,6 +900,19 @@ static Class walletClass(Class cls) {
                                                @"a65c6dc9d964e093e833374e7905849eef42f34000bc039f960f9e2d8c4d5edc6012096ba3f00117c42a2697").hexToData];
     block.blockNo = self.sampleBoundary.blockNo - BLOCK_DIFFICULTY_INTERVAL;
     return block;
+}
+
+- (BTBlock *)firstAfterEarlierBoundary {
+    BTBlock *block = [BTBlock blockWithMessage:(@"00e0612bcc45f3139f1d66c4581387c98d8e7f218b9eb49e184101000000000000000000"
+                                                @"1e43326b22ada439afa59d595f75c5e76a1043fb4c3a9f581b23e740f4fca35f4a16096ba3f00117dc1d2d22").hexToData];
+    block.blockNo = self.earlierBoundary.blockNo + 1;
+    block.isMain = YES;
+    return block;
+}
+
+- (BTBlock *)secondAfterEarlierBoundary {
+    return [BTBlock blockWithMessage:(@"00e016281f88f4b7d44cda00aee0636d4cc52e5fa40d3bcd90a300000000000000000000"
+                                      @"1d94b6699456192d35c49b0838b3d37b257f1e13f0ae4b283c5b54396e605c2f3d17096ba3f001172b2c468a").hexToData];
 }
 
 - (void)testSPVSourcesAndRestartAtNewDifficultyBoundary {
@@ -1272,37 +1305,46 @@ static Class walletClass(Class cls) {
 }
 
 - (void)testAddressHistoryKeepsConfirmedBlocksUntilPeersHaveStopped {
-    [self checkAddressHistoryWithPauseBeforeList:NO includeHD:NO manualReload:NO];
+    [self checkAddressHistory:HistoryConnected];
 }
 
 - (void)testHistoryStartedWhileConnectedCannotRollBackAfterWifiPause {
-    [self checkAddressHistoryWithPauseBeforeList:YES includeHD:NO manualReload:NO];
+    [self checkAddressHistory:HistoryPaused];
 }
 
 - (void)testHDHistoryAfterPausedAddressSyncKeepsTheNewConfirmation {
-    [self checkAddressHistoryWithPauseBeforeList:YES includeHD:YES manualReload:NO];
+    [self checkAddressHistory:HistoryPausedWithHD];
+}
+
+- (void)testHistoryCannotRollBackWhilePeerWriteAndStopAreQueued {
+    [self checkAddressHistory:HistoryPendingWrite];
+}
+
+- (void)testHistoryCannotRollBackNewTipAfterPeerQueueDrains {
+    [self checkAddressHistory:HistoryAdvancedTip];
 }
 
 - (void)testReloadWaitsForStopCleanupBeforeClearingAndRescanning {
-    [self checkAddressHistoryWithPauseBeforeList:NO includeHD:NO manualReload:YES];
+    [self checkAddressHistory:HistoryManualReload];
 }
 
 - (void)reloadWithPendingStop:(PeerRestartRecorder *)recorder queue:(FMDatabaseQueue *)queue {
-    [queue inDatabase:^(FMDatabase *db) {
-        XCTAssertTrue([db executeUpdate:[[walletClass(BTDatabaseManager.class) instance] valueForKey:@"hdAccountAddressSql"]]);
-    }];
     HistoryTestAddress *address = [HistoryTestAddress new];
     address.isSyncComplete = YES;
     recorder.allAddresses = @[address];
-    recorder.waitingTaskCount = 1;
-    __weak PeerRestartRecorder *manager = recorder;
-    recorder.drain = ^(VoidBlock resume) {
-        XCTAssertFalse(manager.running);
-        XCTAssertTrue(address.isSyncComplete);
-        [queue inDatabase:^(FMDatabase *db) { XCTAssertEqual([db intForQuery:@"select count(*) from txs"], 1); }];
-        manager.waitingTaskCount = 0;
-        resume();
-    };
+    BTPeerManager *manager = [walletClass(BTPeerManager.class) instance];
+    manager.running = YES;
+    NSOperationQueue *operations = [manager valueForKey:@"q"];
+    operations.suspended = YES;
+    // Inspect the wallet when reload registers its continuation, then let the real stop finish.
+    Method after = class_getInstanceMethod(manager.class, @selector(afterPendingPeerTasks:));
+    IMP originalAfter = method_getImplementation(after);
+    XCTestExpectation *waiting = [self expectationWithDescription:@"reload waits for stop"];
+    IMP observe = imp_implementationWithBlock(^(id receiver, dispatch_block_t resume) {
+        ((void (*)(id, SEL, dispatch_block_t))originalAfter)(receiver, @selector(afterPendingPeerTasks:), resume);
+        if (receiver == manager) [waiting fulfill];
+    });
+    method_setImplementation(after, observe);
     // Run the actual reset, history request and rollback, stopping just before reconnection.
     XCTestExpectation *finished = [self expectationWithDescription:@"manual reload completed"];
     Method start = class_getInstanceMethod(PeerUtil.class, @selector(startPeer));
@@ -1310,28 +1352,91 @@ static Class walletClass(Class cls) {
     IMP original = method_setImplementation(start, stub);
     @try {
         [[ReloadTxSetting new] reloadTx:nil];
+        [self waitForExpectations:@[waiting] timeout:3];
+        XCTAssertFalse(manager.running);
+        XCTAssertGreaterThan(manager.waitingTaskCount, 0);
+        XCTAssertTrue(address.isSyncComplete);
+        [queue inDatabase:^(FMDatabase *db) { XCTAssertEqual([db intForQuery:@"select count(*) from txs"], 1); }];
+        operations.suspended = NO;
         [self waitForExpectations:@[finished] timeout:3];
         XCTAssertEqual(address.imported, 1u);
         XCTAssertTrue(address.isSyncComplete);
-        XCTAssertEqual(recorder.waitingTaskCount, 0);
+        XCTAssertEqual(manager.waitingTaskCount, 0);
     } @finally {
+        operations.suspended = NO;
         method_setImplementation(start, original);
         imp_removeBlock(stub);
-        recorder.drain = nil;
+        method_setImplementation(after, originalAfter);
+        imp_removeBlock(observe);
     }
 }
 
-- (void)checkAddressHistoryWithPauseBeforeList:(BOOL)pause includeHD:(BOOL)includeHD manualReload:(BOOL)manual {
-    self.readingStoredWallet = manual;
+- (void)deliverHistory:(VoidBlock)reply afterPeerWrite:(BOOL)afterWrite {
+    BTPeerManager *manager = [walletClass(BTPeerManager.class) instance];
+    BTBlockChain *chain = manager.blockChain;
+    BTBlock *tip = chain.lastBlock;
+    BTBlock *next = self.secondAfterEarlierBoundary;
+    NSOperationQueue *operations = [manager valueForKey:@"q"];
+    operations.suspended = YES;
+    @try {
+        // The request started while idle. A peer then queued a write and stopped.
+        manager.running = YES;
+        [operations addOperationWithBlock:^{
+            XCTAssertEqual([chain relayedBlockHeadersForMainChain:@[next]], 1);
+        }];
+        [manager stop];
+        XCTAssertFalse(manager.running);
+        XCTAssertGreaterThan(manager.waitingTaskCount, 0);
+        if (!afterWrite) {
+            reply();
+            XCTAssertEqualObjects(chain.lastBlock.blockHash, tip.blockHash);
+        }
+        XCTestExpectation *drained = [self expectationWithDescription:@"write and stop completed"];
+        [manager afterPendingPeerTasks:^{ [drained fulfill]; }];
+        operations.suspended = NO;
+        [self waitForExpectations:@[drained] timeout:3];
+        XCTAssertEqual(manager.waitingTaskCount, 0);
+        if (afterWrite) {
+            XCTAssertFalse(manager.running);
+            XCTAssertEqualObjects(chain.lastBlock.blockHash, next.blockHash);
+            reply();
+        }
+        XCTAssertEqualObjects(chain.lastBlock.blockHash, next.blockHash);
+    } @finally {
+        operations.suspended = NO;
+    }
+}
+
+- (void)checkAddressHistory:(HistoryScenario)scenario {
+    BOOL includeHD = scenario == HistoryPausedWithHD;
+    BOOL pause = scenario == HistoryPaused || includeHD;
+    BOOL manual = scenario == HistoryManualReload;
+    BOOL peerWrite = scenario == HistoryPendingWrite || scenario == HistoryAdvancedTip;
+    BOOL usePeerQueue = manual || peerWrite;
+    self.readingStoredWallet = usePeerQueue;
+    if (manual) {
+        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        self.walletDatabasePath = path;
+        [self addTeardownBlock:^{ [NSFileManager.defaultManager removeItemAtPath:path error:nil]; }];
+    }
     [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
         recorder.running = recorder.connected = YES;
         [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
             // Reopen a pre-upgrade wallet with a confirmation newer than the address's last UTXO.
-            BTBlock *seed = self.sampleBoundary;
+            BTBlock *seed = peerWrite ? self.earlierBoundary : self.sampleBoundary;
             seed.isMain = YES;
-            BTBlock *tip = self.blockAfterSampleBoundary;
+            BTBlock *tip = peerWrite ? self.firstAfterEarlierBoundary : self.blockAfterSampleBoundary;
             [[walletClass(BTBlockProvider.class) instance] addBlock:seed];
             BTBlockChain *chain = [walletClass(BTBlockChain.class) new];
+            if (usePeerQueue) {
+                // Peer startup reads inputs and outputs. clearAllTx drops the transaction and peer tables.
+                BTDatabaseManager *schema = [walletClass(BTDatabaseManager.class) instance];
+                [queue inDatabase:^(FMDatabase *db) {
+                    for (NSString *key in @[@"insSql", @"outsSql", @"addressesTxsSql", @"peersSql", @"hdAccountAddressSql"]) {
+                        XCTAssertTrue([db executeUpdate:[schema valueForKey:key]]);
+                    }
+                }];
+            }
             HistoryTestHDAccount *account = nil;
             if (includeHD) {
                 [queue inDatabase:^(FMDatabase *db) {
@@ -1354,6 +1459,7 @@ static Class walletClass(Class cls) {
             Method list = class_getInstanceMethod(BlockchairQueryAddressUnspentApi.class, @selector(queryAddressUnspent:callback:andErrorCallBack:));
             Method details = class_getInstanceMethod(BlockchairUnspentTxsApi.class, @selector(queryUnspentTxs:callback:andErrorCallBack:));
             IMP getChain = imp_implementationWithBlock(^id(id receiver) { return chain; });
+            __block VoidBlock beforeReply = nil;
             IMP getList = imp_implementationWithBlock(^(id receiver, NSString *address, DictResponseBlock done, ErrorHandler fail) {
                 if (pause && recorder.running) {
                     confirm();
@@ -1361,8 +1467,13 @@ static Class walletClass(Class cls) {
                     XCTAssertFalse(recorder.running);
                     XCTAssertEqual(recorder.waitingTaskCount, 0);
                 }
-                done(@{BLOCKCHAIR_HAS_UTXO_ADDRESSES: address,
-                       BLOCKCHAIR_UTXO: @[@{@"address": address, @"transaction_hash": [NSString hexWithData:seed.blockHash]}]});
+                if (beforeReply) beforeReply();
+                VoidBlock reply = ^{
+                    done(@{BLOCKCHAIR_HAS_UTXO_ADDRESSES: address,
+                           BLOCKCHAIR_UTXO: @[@{@"address": address, @"transaction_hash": [NSString hexWithData:seed.blockHash]}]});
+                };
+                if (peerWrite) [self deliverHistory:reply afterPeerWrite:scenario == HistoryAdvancedTip];
+                else reply();
             });
             IMP getDetails = imp_implementationWithBlock(^(id receiver, NSString *hash, DictResponseBlock done, ErrorHandler fail) {
                 done(@{hash: @{@"transaction": @{@"block_id": @(seed.blockNo), @"hash": hash, @"time": @"2026-12-01 01:00:00"}}});
@@ -1370,11 +1481,26 @@ static Class walletClass(Class cls) {
             IMP oldChain = method_setImplementation(blocks, getChain);
             IMP oldList = method_setImplementation(list, getList);
             IMP oldDetails = method_setImplementation(details, getDetails);
+            Method peer = class_getClassMethod(walletClass(BTPeerManager.class), @selector(instance));
+            IMP oldPeer = NULL, getPeer = NULL;
             @try {
+                if (usePeerQueue) {
+                    recorder.checkpointSourcesUnavailable = YES; // Keep the host's viewWillAppear: from calling startPeer.
+                    BTPeerManager *manager = [walletClass(BTPeerManager.class) new];
+                    getPeer = imp_implementationWithBlock(^id(id receiver) { return manager; });
+                    oldPeer = method_setImplementation(peer, getPeer);
+                }
                 if (manual) {
                     [self reloadWithPendingStop:recorder queue:queue];
                     XCTAssertEqual(chain.getBlockCount, 1);
                     XCTAssertEqualObjects(chain.lastBlock.blockHash, seed.blockHash);
+                    XCTAssertEqual([chain relayedBlockHeadersForMainChain:@[self.blockAfterSampleBoundary]], 1);
+                    XCTAssertEqualObjects(chain.lastBlock.blockHash, tip.blockHash);
+                    FMDatabase *reader = [FMDatabase databaseWithPath:queue.path];
+                    XCTAssertTrue([reader open]);
+                    XCTAssertEqual([reader intForQuery:@"select count(*) from txs where tx_hash='existing'"], 0);
+                    XCTAssertEqual([reader intForQuery:@"select max(block_no) from blocks where is_main=1"], tip.blockNo);
+                    [reader close];
                     return;
                 }
                 VoidBlock sync = ^{
@@ -1391,6 +1517,13 @@ static Class walletClass(Class cls) {
                     XCTAssertFalse(TransactionsUtil.getIsReloading);
                 };
                 sync();
+                if (peerWrite) {
+                    XCTAssertEqual(chain.getBlockCount, 3);
+                    [queue inDatabase:^(FMDatabase *db) {
+                        XCTAssertEqual([db intForQuery:@"select block_no from txs where tx_hash='existing'"], tip.blockNo);
+                    }];
+                    return;
+                }
                 if (includeHD) XCTAssertEqual(account.imported, 1u);
                 XCTAssertEqualObjects(chain.lastBlock.blockHash, tip.blockHash);
                 if (pause) {
@@ -1400,11 +1533,24 @@ static Class walletClass(Class cls) {
                     recorder.connected = NO; // Reconnecting.
                     sync();
                     XCTAssertEqual(chain.getBlockCount, 2);
+                    // Stopping before the response must not authorize a rollback, even at the same tip.
+                    beforeReply = ^{ [peers networkChanged:ReachableViaWWAN]; };
+                    sync();
+                    XCTAssertFalse(recorder.running);
+                    XCTAssertEqualObjects(chain.lastBlock.blockHash, tip.blockHash);
+                    beforeReply = nil;
                 }
                 recorder.running = NO;
                 recorder.waitingTaskCount = 1; // stop has returned, a peer write is still finishing.
                 sync();
                 XCTAssertEqual(chain.getBlockCount, 2);
+                if (!pause) {
+                    // The request began with pending writes, even though the response arrives after cleanup.
+                    beforeReply = ^{ recorder.waitingTaskCount = 0; };
+                    sync();
+                    beforeReply = nil;
+                    XCTAssertEqualObjects(chain.lastBlock.blockHash, tip.blockHash);
+                }
                 [queue inDatabase:^(FMDatabase *db) {
                     FMResultSet *row = [db executeQuery:@"select block_no from txs where tx_hash='existing'"];
                     XCTAssertTrue([row next]);
@@ -1417,6 +1563,10 @@ static Class walletClass(Class cls) {
                 XCTAssertEqual(chain.getBlockCount, 1);
                 XCTAssertEqualObjects(chain.lastBlock.blockHash, seed.blockHash);
             } @finally {
+                if (oldPeer) {
+                    method_setImplementation(peer, oldPeer);
+                    imp_removeBlock(getPeer);
+                }
                 method_setImplementation(details, oldDetails);
                 method_setImplementation(list, oldList);
                 method_setImplementation(blocks, oldChain);
@@ -2401,10 +2551,7 @@ static Class walletClass(Class cls) {
     self.readingStoredWallet = YES;
     BlockUtil *util = [BlockUtil new];
     [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
-        BTBlock *tip = [BTBlock blockWithMessage:(@"00e0612bcc45f3139f1d66c4581387c98d8e7f218b9eb49e184101000000000000000000"
-                                                  @"1e43326b22ada439afa59d595f75c5e76a1043fb4c3a9f581b23e740f4fca35f4a16096ba3f00117dc1d2d22").hexToData];
-        tip.blockNo = self.earlierBoundary.blockNo + 1;
-        tip.isMain = YES;
+        BTBlock *tip = self.firstAfterEarlierBoundary;
         [[walletClass(BTBlockProvider.class) instance] addBlock:tip];
         // Cross the normal pruning threshold. Merely opening or rejecting this backup must preserve its rows.
         [queue inDatabase:^(FMDatabase *db) {
@@ -2507,8 +2654,7 @@ static Class walletClass(Class cls) {
             XCTAssertEqual(self.successes, 1u);
             XCTAssertEqual(self.failures, 2u);
             XCTAssertEqualObjects(chain.lastBlock.blockHash, tip.blockHash);
-            BTBlock *next = [BTBlock blockWithMessage:(@"00e016281f88f4b7d44cda00aee0636d4cc52e5fa40d3bcd90a300000000000000000000"
-                                                       @"1d94b6699456192d35c49b0838b3d37b257f1e13f0ae4b283c5b54396e605c2f3d17096ba3f001172b2c468a").hexToData];
+            BTBlock *next = self.secondAfterEarlierBoundary;
             XCTAssertEqual([chain relayedBlockHeadersForMainChain:@[next]], 1);
             XCTAssertEqual(chain.lastBlock.blockNo, tip.blockNo + 1);
             XCTAssertEqual(chain.getBlockCount, 2);
