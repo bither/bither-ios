@@ -24,6 +24,7 @@
 #import "BTAddressManager.h"
 #import "BTTxProvider.h"
 #import "DialogAlert.h"
+#import "UIBaseUtil.h"
 #import "TransactionsUtil.h"
 #import "BTHDAccountProvider.h"
 #import "BTHDAccountAddressProvider.h"
@@ -62,30 +63,48 @@ static Setting *reloadTxsSetting;
 #pragma mark - reload tx data from bither.net
 - (void)reloadTx:(DialogProgress *)dialogProgrees {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        VoidBlock restartPeers = [[PeerUtil instance] stopPeerForTransactionReload];
+        if (!restartPeers) {
+            [dialogProgrees dismiss];
+            return;
+        }
         reloadTime = [[NSDate new] timeIntervalSince1970];
-        [[PeerUtil instance] stopPeer];
         BTPeerManager *manager = [BTPeerManager instance];
         // stop returns before the last block write and disconnect have finished.
+        dispatch_block_t reload = ^{ [self reloadAfterStop:dialogProgrees restartPeers:restartPeers]; };
         if (manager.waitingTaskCount && [manager respondsToSelector:@selector(afterPendingPeerTasks:)]) {
-            [manager afterPendingPeerTasks:^{ [self reloadAfterStop:dialogProgrees]; }];
-        } else [self reloadAfterStop:dialogProgrees];
+            [manager afterPendingPeerTasks:reload];
+        } else reload();
     });
 }
 
-- (void)reloadAfterStop:(DialogProgress *)dialogProgrees {
+- (void)reloadAfterStop:(DialogProgress *)dialogProgrees restartPeers:(VoidBlock)restartPeers {
     for (BTAddress *address in [[BTAddressManager instance] allAddresses]) {
         [address setIsSyncComplete:NO];
         [address updateSyncComplete];
     }
     [[BTTxProvider instance] clearAllTx];
     [[BTHDAccountAddressProvider instance] setSyncedAllNotComplete];
-    [self syncWallet:dialogProgrees];
+    [self syncWallet:dialogProgrees restartPeers:restartPeers];
 }
 
-- (void)syncWallet:(DialogProgress *)dialogProgrees {
+- (void)syncWallet:(DialogProgress *)dialogProgrees restartPeers:(VoidBlock)restartPeers {
+    // A failed page can retain both callbacks. Transfer ownership to the retry dialog only.
+    __block VoidBlock pending = restartPeers;
+    BOOL (^lateRestart)(void) = [[PeerUtil instance] lateRestartForTransactionReload];
+    VoidBlock (^takeRestart)(void) = ^VoidBlock {
+        @synchronized (self) {
+            VoidBlock restart = pending;
+            pending = nil;
+            return restart;
+        }
+    };
     [TransactionsUtil syncWallet:^{
+        // HD lookup can report an error before its fallback succeeds, even with no retry window.
+        VoidBlock finish = takeRestart();
+        if (!finish && (!lateRestart || !lateRestart())) return;
         [[NSNotificationCenter defaultCenter] postNotificationName:BTAddressTxLoadingNotification object:NULL];
-        [[PeerUtil instance] startPeer];
+        if (finish) finish();
         if (dialogProgrees) {
             [dialogProgrees dismiss];
         }
@@ -98,13 +117,30 @@ static Setting *reloadTxsSetting;
 
     }           andErrorCallBack:^(NSError *error) {
         [dialogProgrees dismissWithCompletion:^{
+            VoidBlock retry = takeRestart();
+            if (!retry) return;
+            UIWindow *window = self.controller.viewIfLoaded.window;
+            UIViewController *top = window.topViewController;
+            if (!top) return;
             DialogAlert *dialogAlert = [[DialogAlert alloc] initWithConfirmMessage:NSLocalizedString(@"Reload transactions data failed , Please retry again.", nil) confirmStr:NSLocalizedString(@"Retry", nil) confirm:^{
-                [dialogProgrees showInWindow:self.controller.view.window completion:^{
-                    [self syncWallet:dialogProgrees];
+                DialogProgress *next = [[DialogProgress alloc] initWithMessage:NSLocalizedString(@"reload_tx_please_wait", nil)];
+                [next showInWindow:self.controller.view.window completion:^{
+                    [self syncWallet:next restartPeers:retry];
                 }];
             }];
             dialogAlert.touchOutSideToDismiss = false;
-            [dialogAlert showInWindow:self.controller.view.window];
+            if (!top.isBeingDismissed) {
+                [dialogAlert showInWindow:window];
+                return;
+            }
+            // A retry attached to the outgoing PIN screen would keep the restart block out of reach.
+            [top.transitionCoordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    UIWindow *current = self.controller.viewIfLoaded.window;
+                    UIViewController *host = current.topViewController;
+                    if (host && !host.isBeingDismissed) [dialogAlert showInWindow:current];
+                });
+            }];
         }];
 #pragma clang diagnostic pop
     }           addressTxLoading:^(NSString *string) {

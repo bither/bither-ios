@@ -35,6 +35,9 @@ static PeerUtil *peerUtil;
 @property(atomic, readwrite) BOOL explicitlyStopped;
 @property(nonatomic) BOOL stoppedAfterFetch;
 @property(nonatomic) BOOL syncingWallet;
+// The callbacks keep the token alive through retries. Dropping them allows ordinary starts again.
+@property(nonatomic, weak) NSObject *transactionReload;
+@property(nonatomic, weak) NSObject *lateReload;
 @property(nonatomic, strong) NSObject *pendingHDCheck;
 @property(nonatomic, copy) VoidBlock pendingSendCheck;
 @end
@@ -51,8 +54,20 @@ static PeerUtil *peerUtil;
 }
 
 
+- (BOOL)preparePeerStartupAfterReload:(NSObject *)reload {
+    @synchronized (self) {
+        if (reload) {
+            if (reload != self.transactionReload && reload != self.lateReload) return NO;
+        } else if (self.transactionReload) return NO;
+        self.transactionReload = nil;
+        self.lateReload = nil;
+        self.explicitlyStopped = NO;
+        return YES;
+    }
+}
+
 - (void)clearPeerAndRestart {
-    self.explicitlyStopped = NO;
+    if (![self preparePeerStartupAfterReload:nil]) return;
     BTPeerManager *manager = [BTPeerManager instance];
     [manager clearPeers];
     BlockUtil *blocks = [BlockUtil instance];
@@ -61,8 +76,7 @@ static PeerUtil *peerUtil;
 }
 
 - (void)startPeer {
-    self.explicitlyStopped = NO;
-    [self continuePeerStartup];
+    if ([self preparePeerStartupAfterReload:nil]) [self continuePeerStartup];
 }
 
 - (void)waitForSPVRestoreNetwork {
@@ -275,6 +289,32 @@ static PeerUtil *peerUtil;
     [self stopPeerForFetch:NO];
 }
 
+- (VoidBlock)stopPeerForTransactionReload {
+    NSObject *reload = [NSObject new];
+    @synchronized (self) {
+        if (self.transactionReload) return nil;
+        self.transactionReload = reload;
+        [self stopPeer];
+    }
+    return ^{
+        if ([self preparePeerStartupAfterReload:reload]) [self continuePeerStartup];
+    };
+}
+
+- (BOOL (^)(void))lateRestartForTransactionReload {
+    NSObject *attempt = [NSObject new];
+    @synchronized (self) {
+        if (!self.transactionReload) return nil;
+        // A retry supersedes the previous attempt, even when both share the same restart block.
+        self.lateReload = attempt;
+    }
+    return ^BOOL{
+        if (![self preparePeerStartupAfterReload:attempt]) return NO;
+        [self continuePeerStartup];
+        return YES;
+    };
+}
+
 - (void)stopPeerAfterBackgroundFetch {
     [self stopPeerForFetch:YES];
 }
@@ -282,7 +322,10 @@ static PeerUtil *peerUtil;
 - (void)stopPeerForFetch:(BOOL)fetch {
     @synchronized (self) {
         // A late fetch timeout must not turn an import or reload stop into a resumable one.
-        if (!fetch || !self.explicitlyStopped) self.stoppedAfterFetch = fetch;
+        if (!fetch || !self.explicitlyStopped) {
+            self.stoppedAfterFetch = fetch;
+            self.lateReload = nil;
+        }
         self.explicitlyStopped = YES;
         self.pendingHDCheck = nil;
         self.waitingForNetwork = NO;

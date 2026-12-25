@@ -33,6 +33,10 @@
 - (void)clearPeerAndRestart;
 
 - (void)stopPeer;
+// Keep the returned restart block through retries. A concurrent reload gets nil.
+- (VoidBlock)stopPeerForTransactionReload;
+// A delayed HD result may resume only this attempt, without blocking ordinary starts.
+- (BOOL (^)(void))lateRestartForTransactionReload;
 - (void)stopPeerAfterBackgroundFetch;
 - (void)resumeAfterBackgroundFetch;
 

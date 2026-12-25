@@ -39,6 +39,8 @@
 #import "UserDefaultsUtil.h"
 #import "Setting.h"
 #import "ReloadTxSetting.h"
+#import "DialogProgress.h"
+#import "DialogAlert.h"
 #import <sqlite3.h>
 
 @interface Setting (SPVTests)
@@ -70,11 +72,51 @@ static Class walletClass(Class cls) {
 
 @interface PeerUtil (SPVTests)
 @property(readonly) BOOL observingInitialSync;
+- (void)continuePeerStartup;
 - (void)syncSpvFromBitcoinDone;
 @end
 
 @interface ReloadTxSetting (SyncTests)
 - (void)reloadTx:(id)progress;
+- (void)syncWallet:(DialogProgress *)progress restartPeers:(VoidBlock)restartPeers;
+@end
+
+// Keep the host's peer manager and wallet available while UIKit runs animations.
+@interface ReloadTestPeers : PeerUtil
+@property NSUInteger starts;
+@property(strong) XCTestExpectation *started;
+@end
+
+@implementation ReloadTestPeers
+- (void)continuePeerStartup {
+    self.starts++;
+    [self.started fulfill];
+}
+@end
+
+@interface TestReloadSetting : ReloadTxSetting
+@property NSUInteger attempts;
+@property(copy) void (^request)(DialogProgress *, VoidBlock, ErrorHandler);
+@end
+
+@implementation TestReloadSetting
+- (void)syncWallet:(DialogProgress *)progress restartPeers:(VoidBlock)restartPeers {
+    // Stub only this synchronous call, never the wait for the retry button.
+    Method sync = class_getClassMethod(TransactionsUtil.class, @selector(syncWallet:andErrorCallBack:addressTxLoading:));
+    IMP stub = imp_implementationWithBlock(^(id receiver, VoidBlock done, ErrorHandler fail, StringBlock loading) {
+        self.attempts++;
+        if (self.request) self.request(progress, done, fail);
+        else if (self.attempts == 1) fail([NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil]);
+        else done();
+    });
+    IMP original = method_setImplementation(sync, stub);
+    @try {
+        [super syncWallet:progress restartPeers:restartPeers];
+    } @finally {
+        method_setImplementation(sync, original);
+        imp_removeBlock(stub);
+    }
+}
 @end
 
 @interface BitherApi (SPVTests)
@@ -211,6 +253,8 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
 
 @implementation BlockUtilTest
 
+static BOOL resumeHostPeers;
+
 + (void)setUp {
     [super setUp];
     // Let a fresh host finish presenting the initial storyboard before stubbing singletons.
@@ -224,10 +268,21 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
     // Invalidate outstanding callbacks and keep the host's own initializer busy
     // so a foreground resume cannot start a new download against a test wallet.
     [[BlockUtil instance] setValue:[NSMutableSet set] forKey:@"spvRequest"];
+
+    // A returning host can already be downloading blocks. Drain its callbacks before replacing singletons.
+    BTPeerManager *host = [walletClass(BTPeerManager.class) instance];
+    resumeHostPeers = host.running;
+    [host stop];
+    XCTestExpectation *idle = [[XCTestExpectation alloc] initWithDescription:@"host peer queue drained"];
+    [host afterPendingPeerTasks:^{
+        dispatch_async(dispatch_get_main_queue(), ^{ [idle fulfill]; });
+    }];
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[idle] timeout:8], XCTWaiterResultCompleted);
 }
 
 + (void)tearDown {
     [[BlockUtil instance] setValue:nil forKey:@"spvRequest"];
+    if (resumeHostPeers) [[PeerUtil instance] startPeer];
     [super tearDown];
 }
 
@@ -1353,6 +1408,399 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
     [self checkAddressHistory:HistoryAdvancedTip];
 }
 
+- (void)testManualReloadKeepsPeersStoppedThroughRetry {
+    [self checkReloadRetryDuringDismissal:NO leaveSettings:NO];
+}
+
+- (void)testManualReloadRetriesAfterUnlockDismissal {
+    [self checkReloadRetryDuringDismissal:YES leaveSettings:NO];
+}
+
+- (void)testManualReloadReleasesRestartIfSettingsCloseDuringUnlock {
+    [self checkReloadRetryDuringDismissal:YES leaveSettings:YES];
+}
+
+- (void)checkReloadRetryDuringDismissal:(BOOL)unlocking leaveSettings:(BOOL)leaveSettings {
+    UIWindow *window = [[UIWindow alloc] initWithWindowScene:ApplicationDelegate.window.windowScene];
+    UIViewController *controller = [UIViewController new];
+    window.rootViewController = controller;
+    window.hidden = NO;
+    TestReloadSetting *setting = [TestReloadSetting new];
+    setting.controller = controller;
+    ReloadTestPeers *peers = [ReloadTestPeers new];
+    BTPeerManager *manager = [walletClass(BTPeerManager.class) instance];
+    BTAddressManager *wallet = [walletClass(BTAddressManager.class) instance];
+    VoidBlock failReload = ^{
+        @autoreleasepool {
+            __block VoidBlock restart;
+            [self withHotPeers:^(PeerUtil *unused, PeerRestartRecorder *recorder) {
+                restart = [peers stopPeerForTransactionReload];
+                [peers stopPeerAfterBackgroundFetch];
+                [peers resumeAfterBackgroundFetch];
+                [peers startPeer];
+                [peers networkChanged:ReachableViaWiFi];
+                [peers clearPeerAndRestart];
+                XCTAssertTrue(peers.explicitlyStopped);
+                XCTAssertEqualObjects(recorder.events, (@[@"stop", @"stop"]));
+                XCTAssertNil([peers stopPeerForTransactionReload]);
+            }];
+            DialogProgress *progress = [[DialogProgress alloc] initWithMessage:@"Reload"];
+            [setting syncWallet:progress restartPeers:restart];
+        }
+    };
+    @try {
+        if (unlocking) {
+            UIViewController *pin = [UIViewController new];
+            pin.modalPresentationStyle = UIModalPresentationFullScreen;
+            XCTestExpectation *presented = [self expectationWithDescription:@"PIN presented"];
+            [controller presentViewController:pin animated:NO completion:^{ [presented fulfill]; }];
+            [self waitForExpectations:@[presented] timeout:3];
+            XCTestExpectation *dismissed = [self expectationWithDescription:@"PIN dismissed"];
+            [pin dismissViewControllerAnimated:YES completion:^{
+                dispatch_async(dispatch_get_main_queue(), ^{ [dismissed fulfill]; });
+            }];
+            [pin.transitionCoordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+                XCTAssertTrue(pin.isBeingDismissed);
+                XCTAssertEqual(controller.view.window, window);
+                failReload();
+                XCTAssertEqual(pin.childViewControllers.count, 0u);
+                if (leaveSettings) setting.controller = nil;
+            } completion:nil];
+            [self waitForExpectations:@[dismissed] timeout:3];
+        } else {
+            failReload();
+        }
+
+        XCTAssertEqual(setting.attempts, 1u);
+        [peers startPeer];
+        if (leaveSettings) {
+            XCTAssertEqual(controller.childViewControllers.count, 0u);
+            XCTAssertEqual(peers.starts, 1u);
+            return;
+        }
+        XCTAssertTrue(peers.explicitlyStopped);
+        XCTAssertEqual(peers.starts, 0u);
+        XCTAssertEqual(controller.childViewControllers.count, 1u);
+        UIView *alert = controller.childViewControllers.lastObject.view.subviews.lastObject;
+        XCTAssertTrue([alert isKindOfClass:DialogAlert.class]);
+        XCTAssertEqual(alert.window, window);
+        if (!alert) return;
+        peers.started = [self expectationWithDescription:@"one restart after retry"];
+        for (UIView *view in alert.subviews) {
+            if ([view isKindOfClass:UIButton.class]) [(UIButton *)view sendActionsForControlEvents:UIControlEventTouchUpInside];
+        }
+        XCTestExpectation *host = [self expectationWithDescription:@"host peer callback during retry"];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            XCTAssertEqual([walletClass(BTPeerManager.class) instance], manager);
+            XCTAssertEqual([walletClass(BTAddressManager.class) instance], wallet);
+            [host fulfill];
+        });
+        [self waitForExpectations:@[host, peers.started] timeout:3];
+        XCTAssertEqual(setting.attempts, 2u);
+        XCTAssertFalse(peers.explicitlyStopped);
+        XCTAssertEqual(peers.starts, 1u);
+    } @finally {
+        window.hidden = YES;
+        window.rootViewController = nil;
+    }
+}
+
+- (void)testManualReloadIgnoresLateFailureDuringRetry {
+    UIWindow *window = [[UIWindow alloc] initWithWindowScene:ApplicationDelegate.window.windowScene];
+    UIViewController *controller = [UIViewController new];
+    window.rootViewController = controller;
+    window.hidden = NO;
+    TestReloadSetting *setting = [TestReloadSetting new];
+    setting.controller = controller;
+    ReloadTestPeers *peers = [ReloadTestPeers new];
+    NSError *timeout = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil];
+    XCTestExpectation *retried = [self expectationWithDescription:@"retry in progress"];
+    __block ErrorHandler firstFailure;
+    __block VoidBlock finishRetry;
+    __block DialogProgress *active;
+    setting.request = ^(DialogProgress *progress, VoidBlock done, ErrorHandler fail) {
+        if (!firstFailure) {
+            firstFailure = fail;
+            fail(timeout);
+        } else {
+            active = progress;
+            finishRetry = done;
+            [retried fulfill];
+        }
+    };
+    @try {
+        __block VoidBlock restart;
+        [self withHotPeers:^(PeerUtil *unused, PeerRestartRecorder *recorder) {
+            restart = [peers stopPeerForTransactionReload];
+        }];
+        DialogProgress *first = [[DialogProgress alloc] initWithMessage:@"Reload"];
+        XCTestExpectation *shown = [self expectationWithDescription:@"first reload visible"];
+        [first showInWindow:window completion:^{ [shown fulfill]; }];
+        [self waitForExpectations:@[shown] timeout:3];
+        [setting syncWallet:first restartPeers:restart];
+        NSPredicate *hidden = [NSPredicate predicateWithFormat:@"shown == NO"];
+        [self waitForExpectations:@[[self expectationForPredicate:hidden evaluatedWithObject:first handler:nil]] timeout:3];
+        UIView *alert = controller.childViewControllers.lastObject.view.subviews.lastObject;
+        XCTAssertTrue([alert isKindOfClass:DialogAlert.class]);
+        for (UIView *view in alert.subviews) {
+            if ([view isKindOfClass:UIButton.class]) [(UIButton *)view sendActionsForControlEvents:UIControlEventTouchUpInside];
+        }
+        [self waitForExpectations:@[retried] timeout:3];
+        XCTAssertEqual(setting.attempts, 2u);
+        XCTAssertNotNil(firstFailure);
+        XCTAssertNotNil(finishRetry);
+        if (!firstFailure || !finishRetry) return;
+        XCTAssertEqual(active.window, window);
+        XCTAssertEqual(active.alpha, 1);
+
+        // The previous HD fallback fails after the user has already retried.
+        firstFailure(timeout);
+        XCTAssertTrue(active.shown);
+        XCTAssertEqual(active.window, window);
+        XCTAssertEqual(active.alpha, 1);
+        XCTAssertEqual(controller.childViewControllers.count, 1u);
+        XCTAssertTrue(peers.explicitlyStopped);
+        XCTAssertEqual(peers.starts, 0u);
+
+        finishRetry();
+        [self waitForExpectations:@[[self expectationForPredicate:hidden evaluatedWithObject:active handler:nil]] timeout:3];
+        XCTAssertEqual(controller.childViewControllers.count, 0u);
+        XCTAssertFalse(peers.explicitlyStopped);
+        XCTAssertEqual(peers.starts, 1u);
+    } @finally {
+        setting.request = nil;
+        firstFailure = nil;
+        finishRetry = nil;
+        window.hidden = YES;
+        window.rootViewController = nil;
+    }
+}
+
+- (void)testManualReloadRestartsWhenHDFallbackSucceedsUnderPIN {
+    [self checkHDFallbackWithPINVisible:YES beforeReply:nil];
+}
+
+- (void)testManualReloadRestartsAfterHDFallbackSucceedsFollowingPIN {
+    [self checkHDFallbackWithPINVisible:NO beforeReply:nil];
+}
+
+- (void)testManualReloadHDFallbackRespectsLaterStop {
+    [self checkHDFallbackWithPINVisible:NO beforeReply:^(ReloadTestPeers *peers) { [peers stopPeer]; }];
+}
+
+- (void)testManualReloadHDFallbackDoesNotRepeatForegroundRestart {
+    [self checkHDFallbackWithPINVisible:NO beforeReply:^(ReloadTestPeers *peers) {
+        [peers startPeer];
+        XCTAssertEqual(peers.starts, 1u);
+    }];
+}
+
+- (void)testManualReloadHDFallbackCannotFinishNewerReload {
+    __block VoidBlock restart;
+    __block ReloadTestPeers *current;
+    [self checkHDFallbackWithPINVisible:NO beforeReply:^(ReloadTestPeers *peers) {
+        current = peers;
+        restart = [peers stopPeerForTransactionReload];
+        XCTAssertNotNil(restart);
+    }];
+    if (restart) restart();
+    XCTAssertEqual(current.starts, 1u);
+}
+
+- (void)checkHDFallbackWithPINVisible:(BOOL)pinVisible beforeReply:(void (^)(ReloadTestPeers *))beforeReply {
+    UIWindow *window = [[UIWindow alloc] initWithWindowScene:ApplicationDelegate.window.windowScene];
+    UIViewController *controller = [UIViewController new];
+    window.rootViewController = controller;
+    window.hidden = NO;
+    ReloadTxSetting *setting = [ReloadTxSetting new];
+    setting.controller = controller;
+    DialogProgress *progress = [[DialogProgress alloc] initWithMessage:@"Reload"];
+    ReloadTestPeers *peers = [ReloadTestPeers new];
+    HistoryTestHDAccount *account = [HistoryTestHDAccount new];
+    __block DictResponseBlock reply;
+    // Reopen the same database so the host's singletons are restored during UIKit transitions.
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    self.walletDatabasePath = path;
+    [self addTeardownBlock:^{ [NSFileManager.defaultManager removeItemAtPath:path error:nil]; }];
+    @try {
+        XCTestExpectation *shown = [self expectationWithDescription:@"reload visible"];
+        [progress showInWindow:window completion:^{ [shown fulfill]; }];
+        [self waitForExpectations:@[shown] timeout:3];
+        UIViewController *pin = [UIViewController new];
+        pin.modalPresentationStyle = UIModalPresentationFullScreen;
+        XCTestExpectation *covered = [self expectationWithDescription:@"PIN covers settings"];
+        [controller presentViewController:pin animated:NO completion:^{ [covered fulfill]; }];
+        [self waitForExpectations:@[covered] timeout:3];
+        XCTAssertNil(controller.viewIfLoaded.window);
+
+        @autoreleasepool {
+            [self withHotPeers:^(PeerUtil *unused, PeerRestartRecorder *recorder) {
+                recorder.hdAccountMonitored = account;
+                [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
+                    [queue inDatabase:^(FMDatabase *db) {
+                        XCTAssertTrue([db executeUpdate:[[walletClass(BTDatabaseManager.class) instance] valueForKey:@"hdAccountAddressSql"]]);
+                        XCTAssertTrue([db executeUpdate:@"insert into hd_account_addresses "
+                                       "(hd_account_id,path_type,address_index,is_issued,address,pub,is_synced) "
+                                       "values (1,0,0,0,'hd-address','pub',0)"]);
+                    }];
+                    reply = [self startHDReloadWithTimeout:setting progress:progress peers:peers];
+                }];
+            }];
+        }
+        XCTAssertNotNil(reply);
+        if (!reply) return;
+        XCTestExpectation *hidden = [self expectationForPredicate:[NSPredicate predicateWithFormat:@"shown == NO"] evaluatedWithObject:progress handler:nil];
+        [self waitForExpectations:@[hidden] timeout:3];
+        XCTAssertEqual(pin.childViewControllers.count, 0u);
+        if (!pinVisible) {
+            XCTestExpectation *unlocked = [self expectationWithDescription:@"settings visible again"];
+            [pin dismissViewControllerAnimated:NO completion:^{ [unlocked fulfill]; }];
+            [self waitForExpectations:@[unlocked] timeout:3];
+            XCTAssertEqual(controller.viewIfLoaded.window, window);
+        } else {
+            XCTAssertNil(controller.viewIfLoaded.window);
+        }
+        XCTAssertEqual(controller.childViewControllers.count, 0u);
+        XCTAssertTrue(peers.explicitlyStopped);
+        XCTAssertEqual(peers.starts, 0u);
+
+        [self withHotPeers:^(PeerUtil *unused, PeerRestartRecorder *recorder) {
+            recorder.hdAccountMonitored = account;
+            if (beforeReply) beforeReply(peers);
+            NSUInteger starts = peers.starts;
+            BOOL stopped = peers.explicitlyStopped;
+            [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
+                __block NSUInteger completions = 0;
+                id observer = [NSNotificationCenter.defaultCenter addObserverForName:BTAddressTxLoadingNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+                    if (!note.object) completions++;
+                }];
+                @try {
+                    reply(@{@"err_code": @200, @"data": @{@"address": @"hd-address", @"balance": @0, @"tx_count": @0}});
+                } @finally {
+                    [NSNotificationCenter.defaultCenter removeObserver:observer];
+                }
+                [queue inDatabase:^(FMDatabase *db) {
+                    XCTAssertEqual([db intForQuery:@"select is_synced from hd_account_addresses where address='hd-address'"], 1);
+                }];
+                XCTAssertEqual(completions, beforeReply ? 0u : 1u);
+                XCTAssertEqual(peers.starts, starts + (beforeReply ? 0u : 1u));
+                XCTAssertEqual(peers.explicitlyStopped, beforeReply ? stopped : NO);
+            }];
+        }];
+    } @finally {
+        [controller dismissViewControllerAnimated:NO completion:nil];
+        window.hidden = YES;
+        window.rootViewController = nil;
+    }
+}
+
+// Fail the primary lookup, then let the test deliver the real HD fallback callback after dismissal.
+- (DictResponseBlock)startHDReloadWithTimeout:(ReloadTxSetting *)setting progress:(DialogProgress *)progress peers:(ReloadTestPeers *)peers {
+    __block DictResponseBlock reply;
+    Method util = class_getClassMethod(PeerUtil.class, @selector(instance));
+    Method primary = class_getInstanceMethod(BlockchairQueryAddressUnspentApi.class, @selector(queryAddressUnspent:callback:andErrorCallBack:));
+    Method backup = class_getInstanceMethod(BitherApi.class, @selector(queryAddress:callback:andErrorCallBack:));
+    IMP getPeers = imp_implementationWithBlock(^id(id receiver) { return peers; });
+    IMP timeout = imp_implementationWithBlock(^(id receiver, NSString *addr, DictResponseBlock done, ErrorHandler fail) {
+        [peers startPeer]; // Foreground startup must still wait for this reload.
+        XCTAssertEqual(peers.starts, 0u);
+        fail([NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil]);
+    });
+    IMP delayed = imp_implementationWithBlock(^(id receiver, NSString *addr, DictResponseBlock done, ErrorHandler fail) {
+        XCTAssertEqualObjects(addr, @"hd-address");
+        reply = done;
+    });
+    IMP oldUtil = method_setImplementation(util, getPeers);
+    IMP oldPrimary = method_setImplementation(primary, timeout);
+    IMP oldBackup = method_setImplementation(backup, delayed);
+    @try {
+        [setting syncWallet:progress restartPeers:[peers stopPeerForTransactionReload]];
+    } @finally {
+        method_setImplementation(backup, oldBackup);
+        method_setImplementation(primary, oldPrimary);
+        method_setImplementation(util, oldUtil);
+        imp_removeBlock(delayed);
+        imp_removeBlock(timeout);
+        imp_removeBlock(getPeers);
+    }
+    return reply;
+}
+
+- (void)testManualReloadReleasesRestartAfterTransactionDetailsPageFails {
+    [self checkReloadPageFailureWithFallback:NO];
+}
+
+- (void)testManualReloadReleasesRestartAfterFallbackPageFails {
+    [self checkReloadPageFailureWithFallback:YES];
+}
+
+- (void)checkReloadPageFailureWithFallback:(BOOL)fallback {
+    [self withHotPeers:^(PeerUtil *unused, PeerRestartRecorder *recorder) {
+        ReloadTestPeers *peers = [ReloadTestPeers new];
+        HistoryTestAddress *address = [HistoryTestAddress new];
+        address.isSyncComplete = NO;
+        recorder.allAddresses = @[address];
+        NSError *offline = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil];
+        // Exercise the real paging callbacks, including the reference to the next page.
+        Method list = class_getInstanceMethod(BlockchairQueryAddressUnspentApi.class, @selector(queryAddressUnspent:callback:andErrorCallBack:));
+        Method details = class_getInstanceMethod(BlockchairUnspentTxsApi.class, @selector(queryUnspentTxs:callback:andErrorCallBack:));
+        Method backup = class_getInstanceMethod(BitherApi.class, @selector(queryAddressUnspent:withPage:callback:andErrorCallBack:));
+        __block NSUInteger detailPages = 0, backupPages = 0;
+        IMP getList = imp_implementationWithBlock(^(id receiver, NSString *addr, DictResponseBlock done, ErrorHandler fail) {
+            if (fallback) fail(offline);
+            else done(@{BLOCKCHAIR_UTXO: @[@{@"address": addr, @"transaction_hash": @"tx1"},
+                                           @{@"address": addr, @"transaction_hash": @"tx2"}]});
+        });
+        IMP getDetails = imp_implementationWithBlock(^(id receiver, NSString *hash, DictResponseBlock done, ErrorHandler fail) {
+            if (++detailPages == 1) done(@{});
+            else fail(offline);
+        });
+        IMP getBackup = imp_implementationWithBlock(^(id receiver, NSString *addr, int page, DictResponseBlock done, ErrorHandler fail) {
+            backupPages++;
+            XCTAssertEqual(page, (int)backupPages);
+            if (backupPages == 1) done(@{@"err_code": @200, @"data": @{@"list": @[], @"pagesize": @1, @"total_count": @2}});
+            else fail(offline);
+        });
+        IMP oldList = method_setImplementation(list, getList);
+        IMP oldDetails = method_setImplementation(details, getDetails);
+        IMP oldBackup = method_setImplementation(backup, getBackup);
+        @try {
+            @autoreleasepool {
+                // A covered settings page has no window to host a retry.
+                DialogProgress *progress = [[DialogProgress alloc] initWithMessage:@"Reload"];
+                [[ReloadTxSetting new] syncWallet:progress restartPeers:[peers stopPeerForTransactionReload]];
+            }
+        } @finally {
+            method_setImplementation(backup, oldBackup);
+            method_setImplementation(details, oldDetails);
+            method_setImplementation(list, oldList);
+            imp_removeBlock(getBackup);
+            imp_removeBlock(getDetails);
+            imp_removeBlock(getList);
+        }
+        XCTAssertEqual(detailPages, fallback ? 0u : 2u);
+        XCTAssertEqual(backupPages, fallback ? 2u : 0u);
+        XCTAssertFalse([TransactionsUtil getIsReloading]);
+        XCTAssertTrue(peers.explicitlyStopped);
+        [peers startPeer];
+        XCTAssertEqual(peers.starts, 1u);
+        [peers clearPeerAndRestart];
+        XCTAssertTrue([recorder.events containsObject:@"clear"]);
+        XCTAssertNotNil([peers stopPeerForTransactionReload]);
+    }];
+}
+
+- (void)testAbandonedManualReloadAllowsLaterRestart {
+    [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        @autoreleasepool {
+            XCTAssertNotNil([peers stopPeerForTransactionReload]);
+        }
+        XCTAssertTrue(peers.explicitlyStopped);
+        [peers clearPeerAndRestart];
+        XCTAssertEqualObjects(recorder.events, (@[@"stop", @"clear", @"start"]));
+    }];
+}
+
 - (void)testReloadWaitsForStopCleanupBeforeClearingAndRescanning {
     [self checkAddressHistory:HistoryManualReload];
 }
@@ -1376,18 +1824,28 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
     method_setImplementation(after, observe);
     // Run the actual reset, history request and rollback, stopping just before reconnection.
     XCTestExpectation *finished = [self expectationWithDescription:@"manual reload completed"];
-    Method start = class_getInstanceMethod(PeerUtil.class, @selector(startPeer));
-    IMP stub = imp_implementationWithBlock(^(id receiver) { [finished fulfill]; });
+    Method start = class_getInstanceMethod(PeerUtil.class, @selector(continuePeerStartup));
+    __block NSUInteger starts = 0;
+    IMP stub = imp_implementationWithBlock(^(id receiver) {
+        starts++;
+        if (address.imported) [finished fulfill];
+    });
     IMP original = method_setImplementation(start, stub);
     @try {
         [[ReloadTxSetting new] reloadTx:nil];
         [self waitForExpectations:@[waiting] timeout:3];
+        PeerUtil *peers = [PeerUtil instance];
+        [peers startPeer]; // Foreground and background fetch both request startup here.
+        XCTAssertTrue(peers.explicitlyStopped);
+        XCTAssertEqual(starts, 0u);
         XCTAssertFalse(manager.running);
         XCTAssertGreaterThan(manager.waitingTaskCount, 0);
         XCTAssertTrue(address.isSyncComplete);
         [queue inDatabase:^(FMDatabase *db) { XCTAssertEqual([db intForQuery:@"select count(*) from txs"], 1); }];
         operations.suspended = NO;
         [self waitForExpectations:@[finished] timeout:3];
+        XCTAssertEqual(starts, 1u);
+        XCTAssertFalse(peers.explicitlyStopped);
         XCTAssertEqual(address.imported, 1u);
         XCTAssertTrue(address.isSyncComplete);
         XCTAssertEqual(manager.waitingTaskCount, 0);
@@ -1520,6 +1978,10 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
                     oldPeer = method_setImplementation(peer, getPeer);
                 }
                 if (manual) {
+                    beforeReply = ^{
+                        [peers startPeer];
+                        XCTAssertTrue(peers.explicitlyStopped);
+                    };
                     [self reloadWithPendingStop:recorder queue:queue];
                     XCTAssertEqual(chain.getBlockCount, 1);
                     XCTAssertEqualObjects(chain.lastBlock.blockHash, seed.blockHash);
