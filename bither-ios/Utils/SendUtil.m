@@ -25,22 +25,17 @@
     BTPeerManager *manager = [BTPeerManager instance];
     NSNumber *remaining = manager.blocksRemainingForSend;
     if (!remaining) {
-        [[PeerUtil instance] ensurePeerConnectionWithCompletion:^{
-            // Recheck when the main queue handles feedback. Discovery may already have finished.
-            if (manager.connected) {
-                [self checkSyncForAddress:address remaining:manager.blocksRemainingForSend blockedMessage:showMessage];
-                return;
-            }
+        if (manager.connected) {
+            showMessage(NSLocalizedString(@"no_sync_complete", nil));
+        } else {
             showMessage(manager.running ? NSLocalizedString(@"tip_no_peers_connected_scan", nil)
                                         : NSLocalizedString(@"tip_no_peers_connected", nil));
-        }];
+        }
+        // PeerUtil needs a non-nil completion to share startup and resume after a checkpoint.
+        [[PeerUtil instance] ensurePeerConnectionWithCompletion:^{}];
         return NO;
     }
-    return [self checkSyncForAddress:address remaining:remaining blockedMessage:showMessage];
-}
-
-+ (BOOL)checkSyncForAddress:(BTAddress *)address remaining:(NSNumber *)remaining blockedMessage:(StringBlock)showMessage {
-    if (!remaining || !address.isSyncComplete) {
+    if (!address.isSyncComplete) {
         showMessage(NSLocalizedString(@"no_sync_complete", nil));
         return NO;
     }

@@ -298,16 +298,21 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
     }];
 }
 
-- (NSString *)blockedSendMessage {
-    XCTestExpectation *shown = [self expectationWithDescription:@"send check reports a message"];
-    __block NSString *message;
+- (NSMutableArray<NSString *> *)tapBlockedSend {
+    NSMutableArray *messages = [NSMutableArray array];
     XCTAssertFalse([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *tip) {
         XCTAssertTrue(NSThread.isMainThread);
-        message = tip;
-        [shown fulfill];
+        [messages addObject:tip];
     }]);
-    [self waitForExpectations:@[shown] timeout:3];
-    return message;
+    XCTAssertEqual(messages.count, 1u); // Feedback must not wait for peer startup.
+    return messages;
+}
+
+- (NSString *)blockedSendMessage {
+    NSArray *messages = [self tapBlockedSend];
+    [self drainSPVQueue];
+    XCTAssertEqual(messages.count, 1u);
+    return messages.firstObject;
 }
 
 #ifdef ERR_TX_MISSING_CHANGE_ADDRESS_CODE
@@ -319,7 +324,7 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
 
 - (void)testSendWithoutVerifiedPeersRestartsOnlyEligibleConnections {
     [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
-        XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected_scan", nil));
+        XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected", nil));
         XCTAssertEqualObjects(recorder.events, (@[@"start"]));
         recorder.connected = YES;
         XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"no_sync_complete", nil));
@@ -333,7 +338,8 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
         recorder.connected = NO;
         recorder.currentReachabilityStatus = ReachableViaWWAN;
         recorder.syncSpvFinish = NO;
-        XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected", nil));
+        XCTAssertTrue(recorder.running);
+        XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected_scan", nil));
         XCTAssertFalse(recorder.running); // Wi-Fi only.
         [peers stopPeer];
         recorder.currentReachabilityStatus = ReachableViaWiFi;
@@ -343,35 +349,54 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
     }];
 }
 
-- (void)testSendShowsRemainingBlocksWhenPeerVerifiesBeforeFeedback {
+- (void)testSendShowsNewSyncProgressOnlyOnTheNextTap {
     [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
         recorder.running = YES;
-        XCTestExpectation *shown = [self expectationWithDescription:@"send shows sync progress"];
-        XCTAssertFalse([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *message) {
-            XCTAssertTrue(NSThread.isMainThread);
-            XCTAssertEqualObjects(message, ([NSString stringWithFormat:NSLocalizedString(@"tip_sync_block_height", nil), @10]));
-            [shown fulfill];
-        }]);
+        NSArray *messages = [self tapBlockedSend];
+        NSString *search = NSLocalizedString(@"tip_no_peers_connected_scan", nil);
+        XCTAssertEqualObjects(messages, @[search]);
         recorder.connected = YES;
         recorder.blocksRemainingForSend = @10;
-        [self waitForExpectations:@[shown] timeout:3];
+        [self drainSPVQueue];
+        NSString *progress = [NSString stringWithFormat:NSLocalizedString(@"tip_sync_block_height", nil), @10];
+        XCTAssertEqualObjects(messages, @[search]);
+        XCTAssertEqualObjects(self.blockedSendMessage, progress);
     }];
 }
 
-- (void)testSendSuppressesStaleSearchMessageWhenPeerVerifiesBeforeFeedback {
+- (void)testSendGivesImmediateFeedbackAndRequiresNewTapAfterVerification {
     [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
-        recorder.running = YES;
+        NSMutableArray *messages = [NSMutableArray array];
         XCTAssertFalse([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *message) {
-            XCTFail(@"Unexpected search message after verification: %@", message);
+            XCTAssertEqual(recorder.events.count, 0u);
+            [messages addObject:message];
         }]);
+        NSString *noPeers = NSLocalizedString(@"tip_no_peers_connected", nil);
+        XCTAssertEqualObjects(messages, @[noPeers]);
+        XCTAssertEqualObjects(recorder.events, @[@"start"]);
         recorder.connected = YES;
         recorder.blocksRemainingForSend = @0;
-        XCTestExpectation *drained = [self expectationWithDescription:@"send feedback completed"];
-        dispatch_async(dispatch_get_main_queue(), ^{ [drained fulfill]; });
-        [self waitForExpectations:@[drained] timeout:3];
+        [self drainSPVQueue];
+        XCTAssertEqualObjects(messages, @[noPeers]);
         XCTAssertTrue([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *message) {
             XCTFail(@"%@", message);
         }]);
+    }];
+}
+
+- (void)testSendDoesNotRepeatUnchangedFeedbackWithinOneTap {
+    [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        recorder.running = YES;
+        NSArray *first = [self tapBlockedSend];
+        NSArray *second = [self tapBlockedSend];
+        [self drainSPVQueue];
+        XCTAssertEqualObjects(first, @[NSLocalizedString(@"tip_no_peers_connected_scan", nil)]);
+        XCTAssertEqualObjects(second, first);
+
+        recorder.connected = YES;
+        NSArray *verifying = [self tapBlockedSend];
+        [self drainSPVQueue];
+        XCTAssertEqualObjects(verifying, @[NSLocalizedString(@"no_sync_complete", nil)]);
     }];
 }
 
@@ -429,7 +454,11 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
                 recorder.allSyncComplete = NO;
                 [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"bitheri_done_sync_from_spv"];
                 self.responses = @[];
-                XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected", nil));
+                NSArray *failed = [self tapBlockedSend];
+                [self waitForStoredWalletRead:blocks];
+                [self drainSPVQueue];
+                NSString *noPeers = NSLocalizedString(@"tip_no_peers_connected", nil);
+                XCTAssertEqualObjects(failed, @[noPeers]);
                 XCTAssertEqual(self.requests.count, 3u);
                 XCTAssertFalse(blocks.syncSpvFinish);
                 XCTAssertFalse(recorder.doneSyncFromSPV);
@@ -438,11 +467,16 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
                 [self.requests removeAllObjects];
                 [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"bitheri_done_sync_from_spv"];
                 self.responses = @[@(self.sampleBoundary.blockNo + 5), @[[self mempoolBlock:self.sampleBoundary]]];
-                XCTAssertFalse([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *message) {
-                    XCTFail(@"Repeated taps should share one banner, got %@", message);
-                }]);
+                NSArray *first = [self tapBlockedSend];
+                NSArray *second = [self tapBlockedSend];
+                XCTAssertEqualObjects(first, @[noPeers]);
+                XCTAssertEqualObjects(second, @[noPeers]);
                 XCTAssertFalse(recorder.running);
-                XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected_scan", nil));
+                [self waitForStoredWalletRead:blocks];
+                [self drainSPVQueue];
+                // Both taps share startup without receiving another message.
+                XCTAssertEqualObjects(first, @[noPeers]);
+                XCTAssertEqualObjects(second, @[noPeers]);
                 XCTAssertTrue(blocks.syncSpvFinish);
                 XCTAssertFalse(recorder.doneSyncFromSPV);
                 XCTAssertEqual(self.requests.count, 2u);
@@ -480,7 +514,10 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
             IMP original = method_setImplementation(instance, useWallet);
             IMP oldSync = method_setImplementation(sync, wallet);
             @try {
-                XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected_scan", nil));
+                NSArray *messages = [self tapBlockedSend];
+                [self waitForStoredWalletRead:blocks];
+                [self drainSPVQueue];
+                XCTAssertEqualObjects(messages, @[NSLocalizedString(@"tip_no_peers_connected", nil)]);
                 XCTAssertTrue(blocks.syncSpvFinish);
                 XCTAssertFalse(recorder.doneSyncFromSPV);
                 XCTAssertTrue(recorder.running);
@@ -506,17 +543,14 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
             recorder.syncSpvFinish = NO;
             recorder.currentReachabilityStatus = ReachableViaWiFi;
             [recorder.events removeAllObjects];
-            XCTestExpectation *shown = [self expectationWithDescription:@"startup was interrupted"];
-            XCTAssertFalse([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *message) {
-                XCTAssertEqualObjects(message, NSLocalizedString(@"tip_no_peers_connected", nil));
-                [shown fulfill];
-            }]);
+            NSArray *messages = [self tapBlockedSend];
             XCTAssertEqualObjects(recorder.events.lastObject, @"download");
             if (stop.boolValue) [peers stopPeer];
             else recorder.currentReachabilityStatus = ReachableViaWWAN;
             recorder.syncSpvFinish = YES;
             [peers spvInitializationFinished:YES];
-            [self waitForExpectations:@[shown] timeout:3];
+            [self drainSPVQueue];
+            XCTAssertEqualObjects(messages, @[NSLocalizedString(@"tip_no_peers_connected", nil)]);
             XCTAssertFalse(recorder.running);
             [peers networkChanged:ReachableViaWiFi];
             XCTAssertEqual(recorder.running, !stop.boolValue);
@@ -527,7 +561,8 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
 - (void)checkRecoveredPeerWithWalletSyncSuccess:(BOOL)success {
     [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
         recorder.allSyncComplete = recorder.doneSyncFromSPV = NO;
-        XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected_scan", nil));
+        XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected", nil));
+        XCTAssertTrue(recorder.running);
         recorder.connected = recorder.doneSyncFromSPV = YES;
         recorder.blocksRemainingForSend = @0;
         [recorder.events removeAllObjects];
@@ -566,7 +601,7 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
     [self checkRecoveredPeerWithWalletSyncSuccess:YES];
 }
 
-- (void)testSendWaitsForOtherAddressesBeforeReportingPeerState {
+- (void)testSendGivesFeedbackBeforeOtherAddressesFinishSyncing {
     [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
         recorder.allSyncComplete = NO;
         __block VoidBlock succeed;
@@ -582,15 +617,10 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
         @try {
             for (NSNumber *success in @[@NO, @YES]) {
                 started = [self expectationWithDescription:@"synchronize the other address"];
-                XCTestExpectation *shown = [self expectationWithDescription:@"report final manager status"];
-                __block NSString *message = nil;
-                XCTAssertFalse([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *tip) {
-                    XCTAssertTrue(NSThread.isMainThread);
-                    message = tip;
-                    [shown fulfill];
-                }]);
+                NSArray *messages = [self tapBlockedSend];
+                NSString *noPeers = NSLocalizedString(@"tip_no_peers_connected", nil);
+                XCTAssertEqualObjects(messages, @[noPeers]);
                 [self waitForExpectations:@[started] timeout:3];
-                XCTAssertNil(message);
                 XCTAssertFalse(recorder.running);
                 if (success.boolValue) {
                     recorder.allSyncComplete = YES;
@@ -598,10 +628,9 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
                 } else {
                     fail([NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorTimedOut userInfo:nil]);
                 }
-                [self waitForExpectations:@[shown] timeout:3];
+                [self drainSPVQueue];
                 XCTAssertEqual(recorder.running, success.boolValue);
-                XCTAssertEqualObjects(message, success.boolValue ? NSLocalizedString(@"tip_no_peers_connected_scan", nil)
-                                                                 : NSLocalizedString(@"tip_no_peers_connected", nil));
+                XCTAssertEqualObjects(messages, @[noPeers]);
             }
         } @finally {
             method_setImplementation(sync, original);
