@@ -66,7 +66,6 @@ static Class walletClass(Class cls) {
 }
 
 @interface BlockUtil (SPVTests)
-- (void)finishDownloadingBlock:(BTBlock *)block;
 - (void)checkInitialHeight:(NSNotification *)notification;
 @end
 
@@ -493,6 +492,7 @@ static BOOL resumeHostPeers;
 }
 
 - (void)testSendRetriesMissingSPVBlockAndWaitsForPeerStartup {
+    self.readingStoredWallet = YES;
     [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
         [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
             BlockUtil *blocks = [BlockUtil new];
@@ -546,6 +546,7 @@ static BOOL resumeHostPeers;
 }
 
 - (void)testSendResumesHeaderSyncAfterInterruptedCheckpointSave {
+    self.readingStoredWallet = YES;
     [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
         XCTAssertTrue([[walletClass(Reachability.class) reachabilityForInternetConnection] respondsToSelector:@selector(startNotifier)]);
         [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
@@ -1000,6 +1001,7 @@ static BOOL resumeHostPeers;
 }
 
 - (void)testSPVSourcesAndRestartAtNewDifficultyBoundary {
+    self.readingStoredWallet = YES;
     BTBlock *seed = self.sampleBoundary;
     NSDictionary *mempool = [self mempoolBlock:seed];
     NSDictionary *bither = @{@"ver": mempool[@"version"], @"block_no": @979776, @"prev_block": mempool[@"previousblockhash"],
@@ -1028,7 +1030,7 @@ static BOOL resumeHostPeers;
             self.responses = responses;
             [util syncSpvBlock];
             [util syncSpvBlock];
-            [self drainSPVQueue];
+            [self waitForStoredWalletRead:util];
             XCTAssertEqualObjects(self.requests, [urls subarrayWithRange:NSMakeRange(0, responses.count)]);
             XCTAssertTrue(util.syncSpvFinish);
             BTBlockChain *reopened = [walletClass(BTBlockChain.class) new];
@@ -1037,7 +1039,7 @@ static BOOL resumeHostPeers;
             [util setValue:reopened forKey:@"blockChain"];
             [defaults setDownloadSpvFinish:NO];
             [util syncSpvBlock];
-            [self drainSPVQueue];
+            [self waitForStoredWalletRead:util];
             XCTAssertTrue(util.syncSpvFinish);
             XCTAssertEqual(reopened.getBlockCount, 1);
             XCTAssertEqual(self.requests.count, responses.count);
@@ -1066,6 +1068,7 @@ static BOOL resumeHostPeers;
 }
 
 - (void)testAllSPVSourcesFailAndRetry {
+    self.readingStoredWallet = YES;
     [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
         BlockUtil *util = [BlockUtil new];
         BTBlockChain *chain = [walletClass(BTBlockChain.class) new];
@@ -1074,20 +1077,21 @@ static BOOL resumeHostPeers;
         [defaults setDownloadSpvFinish:NO];
         self.responses = @[NSNull.null, @[], @{@"height": @980350}, @{@"blocks": @[]}];
         [util syncSpvBlock];
-        [self drainSPVQueue];
+        [self waitForStoredWalletRead:util];
         XCTAssertEqual(self.failures, 1u);
         XCTAssertEqual(chain.getBlockCount, 0);
         XCTAssertFalse(defaults.getDownloadSpvFinish);
         [self.requests removeAllObjects];
         self.responses = @[@(self.sampleBoundary.blockNo + 5), @[[self mempoolBlock:self.sampleBoundary]]];
         [util syncSpvBlock];
-        [self drainSPVQueue];
+        [self waitForStoredWalletRead:util];
         XCTAssertTrue(util.syncSpvFinish);
         XCTAssertEqual(self.successes, 1u);
     }];
 }
 
 - (void)testCheckpointMustBeVerifiedAndCommittedBeforeCompletion {
+    self.readingStoredWallet = YES;
     BlockUtil *util = [BlockUtil new];
     [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
         BTBlockChain *chain = [walletClass(BTBlockChain.class) new];
@@ -1096,12 +1100,18 @@ static BOOL resumeHostPeers;
         [defaults setDownloadSpvFinish:YES]; // Older builds could leave a flag with an empty database.
         XCTAssertFalse(util.syncSpvFinish);
 
+        void (^download)(BTBlock *) = ^(BTBlock *block) {
+            [self.requests removeAllObjects];
+            self.responses = @[@(block.blockNo + 5), @[[self mempoolBlock:block]]];
+            [util syncSpvBlock];
+            [self waitForStoredWalletRead:util];
+        };
         BTBlock *seed = self.earlierBoundary;
         NSMutableData *wire = [seed.toDataWithHash mutableCopy];
         ((uint8_t *)wire.mutableBytes)[79] ^= 1;
         BTBlock *wrong = [BTBlock blockWithMessage:wire];
         wrong.blockNo = seed.blockNo;
-        [util finishDownloadingBlock:wrong];
+        download(wrong);
         XCTAssertFalse(defaults.getDownloadSpvFinish);
         XCTAssertEqual(self.failures, 1u);
         [wrong setValue:seed.blockHash forKey:@"blockHash"];
@@ -1115,7 +1125,7 @@ static BOOL resumeHostPeers;
         [queue inDatabase:^(FMDatabase *db) {
             XCTAssertTrue([db executeUpdate:@"create trigger fail_seed before insert on blocks begin select raise(abort,'seed write failed'); end"]);
         }];
-        [util finishDownloadingBlock:seed];
+        download(seed);
         XCTAssertEqual(self.failures, 2u);
         XCTAssertEqual(self.successes, 0u);
         XCTAssertFalse(defaults.getDownloadSpvFinish);
@@ -1123,9 +1133,7 @@ static BOOL resumeHostPeers;
         XCTAssertNil(chain.lastBlock);
 
         [queue inDatabase:^(FMDatabase *db) { XCTAssertTrue([db executeUpdate:@"drop trigger fail_seed"]); }];
-        self.responses = @[@(seed.blockNo + 5), @[[self mempoolBlock:seed]]];
-        [util syncSpvBlock];
-        [self drainSPVQueue];
+        download(seed);
         XCTAssertTrue(util.syncSpvFinish);
         XCTAssertEqual(self.successes, 1u);
         XCTAssertEqualObjects(chain.lastBlock.blockHash, seed.blockHash);
@@ -1135,7 +1143,8 @@ static BOOL resumeHostPeers;
         [defaults setDownloadSpvFinish:NO];
         chain = [walletClass(BTBlockChain.class) new];
         [util setValue:chain forKey:@"blockChain"];
-        [util finishDownloadingBlock:seed];
+        [util syncSpvBlock];
+        [self waitForStoredWalletRead:util];
         XCTAssertTrue(util.syncSpvFinish);
         XCTAssertEqual(chain.getBlockCount, 1);
         XCTAssertEqual(self.successes, 2u);
@@ -1336,6 +1345,7 @@ static BOOL resumeHostPeers;
 }
 
 - (void)testManualResetResumesAfterCheckpointCommitWithoutDelegate {
+    self.readingStoredWallet = YES;
     BlockUtil *util = [BlockUtil new];
     PeerUtil *peers = [PeerUtil new];
     PeerRestartRecorder *recorder = [PeerRestartRecorder new];
@@ -1359,7 +1369,7 @@ static BOOL resumeHostPeers;
                 [defaults setDownloadSpvFinish:NO];
                 [peers clearPeerAndRestart];
                 XCTAssertFalse(util.syncSpvFinish);
-                [self drainSPVQueue];
+                [self waitForStoredWalletRead:util];
                 XCTAssertTrue(util.syncSpvFinish);
                 XCTAssertEqual(chain.getBlockCount, 1);
                 XCTAssertEqualObjects(chain.lastBlock.blockHash, self.sampleBoundary.blockHash);
@@ -2492,6 +2502,147 @@ static BOOL resumeHostPeers;
     }];
 }
 
+- (BTBlockChain *)prepareLegacyWalletWithHistoryOnly:(BlockUtil *)blocks {
+    [[[walletClass(BTDatabaseManager.class) instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
+        XCTAssertTrue([db executeUpdate:@"delete from blocks"]);
+        XCTAssertTrue([db executeUpdate:@"insert into txs(tx_hash,block_no) values('existing',100)"]);
+    }];
+    BTBlockChain *chain = [walletClass(BTBlockChain.class) new];
+    [blocks setValue:chain forKey:@"blockChain"];
+    blocks.delegate = self;
+    return chain;
+}
+
+- (void)testLockedInitialCheckpointWriteRetriesOffMainAndKeepsWalletHistory {
+    self.walletDatabasePath = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    [self withLegacyWalletMissingBoundary:^(BlockUtil *blocks, PeerUtil *peers, PeerRestartRecorder *recorder, UserDefaultsUtil *defaults) {
+        BTBlockChain *chain = [self prepareLegacyWalletWithHistoryOnly:blocks];
+        FMDatabaseQueue *queue = [[walletClass(BTDatabaseManager.class) instance] getTxDbQueue];
+        self.responses = @[@(self.sampleBoundary.blockNo + 5), @[[self mempoolBlock:self.sampleBoundary]]];
+        // Allow the upgrade checks to read the database, but block the first INSERT.
+        FMDatabase *writer = [FMDatabase databaseWithPath:queue.path];
+        __block LockedWalletReads reads = {0};
+        XCTAssertTrue([writer open]);
+        XCTAssertTrue([writer executeUpdate:@"begin immediate"]);
+        [queue inDatabase:^(FMDatabase *db) {
+            sqlite3_busy_handler(db.sqliteHandle, recordLockedWalletRead, &reads);
+        }];
+        @try {
+            [blocks syncSpvBlock];
+            [blocks syncSpvBlock];
+            [self waitForStoredWalletRead:blocks];
+            XCTAssertEqual(self.requests.count, 2u);
+            XCTAssertGreaterThan(reads.attempts, 0u);
+            XCTAssertFalse(reads.onMainThread);
+            XCTAssertNil(chain.lastBlock);
+            XCTAssertFalse(defaults.getDownloadSpvFinish);
+            XCTAssertTrue(recorder.doneSyncFromSPV);
+            XCTAssertEqual(self.failures, 1u);
+        } @finally {
+            [writer rollback];
+            [writer close];
+            [queue inDatabase:^(FMDatabase *db) { sqlite3_busy_handler(db.sqliteHandle, NULL, NULL); }];
+        }
+        [self.requests removeAllObjects];
+        [blocks syncSpvBlock];
+        [self waitForStoredWalletRead:blocks];
+        XCTAssertTrue(blocks.syncSpvFinish);
+        XCTAssertTrue(recorder.doneSyncFromSPV);
+        XCTAssertEqual(self.successes, 1u);
+        XCTAssertEqual(chain.getBlockCount, 1);
+        XCTAssertEqualObjects(chain.lastBlock.blockHash, self.sampleBoundary.blockHash);
+    }];
+    [NSFileManager.defaultManager removeItemAtPath:self.walletDatabasePath error:nil];
+}
+
+- (void)testStopAfterInitialCheckpointCommitIgnoresCompletionAndRetries {
+    [self withLegacyWalletMissingBoundary:^(BlockUtil *blocks, PeerUtil *peers, PeerRestartRecorder *recorder, UserDefaultsUtil *defaults) {
+        BTBlockChain *chain = [self prepareLegacyWalletWithHistoryOnly:blocks];
+        BTBlock *seed = self.earlierBoundary;
+        self.responses = @[@(seed.blockNo + 5), @[[self mempoolBlock:seed]]];
+        // Queue the stop ahead of the main-thread completion, after SQLite has committed.
+        Method save = class_getInstanceMethod(walletClass(BTBlockChain.class), @selector(addSPVBlock:));
+        IMP original = method_getImplementation(save);
+        IMP stop = imp_implementationWithBlock(^BOOL(BTBlockChain *stored, BTBlock *block) {
+            XCTAssertFalse(NSThread.isMainThread);
+            BOOL saved = ((BOOL (*)(id, SEL, id))original)(stored, @selector(addSPVBlock:), block);
+            dispatch_async(dispatch_get_main_queue(), ^{ [peers stopPeer]; });
+            return saved;
+        });
+        method_setImplementation(save, stop);
+        @try {
+            [blocks syncSpvBlock];
+            [self waitForStoredWalletRead:blocks];
+            [self drainSPVQueue];
+        } @finally {
+            method_setImplementation(save, original);
+            imp_removeBlock(stop);
+        }
+        XCTAssertTrue(peers.explicitlyStopped);
+        XCTAssertNil(chain.lastBlock);
+        XCTAssertEqual(chain.getBlockCount, 1);
+        XCTAssertFalse(defaults.getDownloadSpvFinish);
+        XCTAssertTrue(recorder.doneSyncFromSPV);
+        XCTAssertEqual(self.successes + self.failures, 0u);
+
+        // The API advanced while stopped. The already committed checkpoint must still be usable.
+        [self.requests removeAllObjects];
+        self.responses = @[@(self.sampleBoundary.blockNo + 5), @[[self mempoolBlock:self.sampleBoundary]]];
+        [peers clearPeerAndRestart];
+        [self waitForStoredWalletRead:blocks];
+        XCTAssertTrue(blocks.syncSpvFinish);
+        XCTAssertEqual(self.requests.count, 0u);
+        XCTAssertTrue(recorder.doneSyncFromSPV);
+        XCTAssertEqual(chain.getBlockCount, 1);
+        XCTAssertEqualObjects(chain.lastBlock.blockHash, seed.blockHash);
+        XCTAssertEqual(self.successes, 1u);
+    }];
+}
+
+- (void)testWifiReturnsBeforeInitialCheckpointWriteFinishes {
+    [self withLegacyWalletMissingBoundary:^(BlockUtil *blocks, PeerUtil *peers, PeerRestartRecorder *recorder, UserDefaultsUtil *defaults) {
+        BTBlockChain *chain = [self prepareLegacyWalletWithHistoryOnly:blocks];
+        BTBlock *seed = self.sampleBoundary;
+        self.responses = @[@(seed.blockNo + 5), @[[self mempoolBlock:seed]]];
+        XCTestExpectation *writing = [self expectationWithDescription:@"first checkpoint write started"];
+        dispatch_semaphore_t resume = dispatch_semaphore_create(0);
+        Method save = class_getInstanceMethod(walletClass(BTBlockChain.class), @selector(addSPVBlock:));
+        IMP original = method_getImplementation(save);
+        IMP pause = imp_implementationWithBlock(^BOOL(BTBlockChain *stored, BTBlock *block) {
+            [writing fulfill];
+            long result = dispatch_semaphore_wait(resume, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+            XCTAssertEqual(result, 0L, @"Network recovery blocked the main thread");
+            return ((BOOL (*)(id, SEL, id))original)(stored, @selector(addSPVBlock:), block);
+        });
+        method_setImplementation(save, pause);
+        @try {
+            [blocks syncSpvBlock];
+            [self waitForExpectations:@[writing] timeout:3];
+            recorder.currentReachabilityStatus = NotReachable;
+            [peers networkChanged:NotReachable];
+            XCTAssertNil([blocks valueForKey:@"spvRequest"]);
+            [self.requests removeAllObjects];
+            self.responses = @[]; // All checkpoint sources are unavailable on reconnect.
+            recorder.currentReachabilityStatus = ReachableViaWiFi;
+            [peers networkChanged:ReachableViaWiFi];
+            XCTAssertFalse(defaults.getDownloadSpvFinish);
+            dispatch_semaphore_signal(resume);
+            [self waitForStoredWalletRead:blocks];
+        } @finally {
+            method_setImplementation(save, original);
+            imp_removeBlock(pause);
+        }
+        XCTAssertEqual(self.requests.count, 0u);
+        XCTAssertTrue(blocks.syncSpvFinish);
+        XCTAssertTrue(blocks.canOpenHotWallet);
+        XCTAssertTrue(recorder.doneSyncFromSPV);
+        XCTAssertEqual(chain.getBlockCount, 1);
+        XCTAssertEqualObjects(chain.lastBlock.blockHash, seed.blockHash);
+        XCTAssertEqual(self.successes, 1u);
+        XCTAssertEqual(self.failures, 0u);
+    }];
+}
+
 - (void)testStoppingEmptyWalletIgnoresInFlightHeightEvenAfterRestart {
     [self withLegacyWalletMissingBoundary:^(BlockUtil *blocks, PeerUtil *peers, PeerRestartRecorder *recorder, UserDefaultsUtil *defaults) {
         [[[walletClass(BTDatabaseManager.class) instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
@@ -2519,7 +2670,7 @@ static BOOL resumeHostPeers;
         if (late) late(@(self.sampleBoundary.blockNo + 5));
         late = nil;
         XCTAssertEqual(self.requests.count, 1u);
-        [self drainSPVQueue];
+        [self waitForStoredWalletRead:blocks];
         XCTAssertEqual(self.requests.count, 4u);
         XCTAssertNil(chain.lastBlock);
         XCTAssertFalse(blocks.syncSpvFinish);
@@ -2858,7 +3009,65 @@ static BOOL resumeHostPeers;
     }];
 }
 
+- (void)testInterruptedCheckpointRetriesOffMainAndIgnoresAReopenedWallet {
+    self.readingStoredWallet = YES;
+    self.walletDatabasePath = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
+            XCTAssertTrue([[walletClass(BTBlockChain.class) new] addSPVBlock:self.sampleBoundary]);
+            [defaults setDownloadSpvFinish:NO];
+            [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"bitheri_done_sync_from_spv"];
+            recorder.readStoredSyncFlag = YES;
+            recorder.allSyncComplete = NO;
+            recorder.allAddresses = @[[BTAddress new]];
+            BlockUtil *blocks = [BlockUtil new];
+            blocks.delegate = self;
+            [blocks setValue:[walletClass(BTBlockChain.class) new] forKey:@"blockChain"];
+            FMDatabase *writer = [FMDatabase databaseWithPath:queue.path];
+            __block LockedWalletReads reads = {0};
+            XCTAssertTrue([writer open]);
+            XCTAssertTrue([writer executeUpdate:@"begin exclusive"]);
+            [queue inDatabase:^(FMDatabase *db) {
+                sqlite3_busy_handler(db.sqliteHandle, recordLockedWalletRead, &reads);
+            }];
+            @try {
+                [blocks syncSpvBlock];
+                [blocks syncSpvBlock];
+                [self waitForStoredWalletRead:blocks];
+                XCTAssertEqual(reads.attempts, 1u);
+                XCTAssertFalse(reads.onMainThread);
+                XCTAssertFalse(defaults.getDownloadSpvFinish);
+                XCTAssertTrue(recorder.doneSyncFromSPV);
+                XCTAssertEqual(self.failures, 1u);
+            } @finally {
+                [writer rollback];
+                [writer close];
+                [queue inDatabase:^(FMDatabase *db) { sqlite3_busy_handler(db.sqliteHandle, NULL, NULL); }];
+            }
+
+            // Replace the chain after the read is scheduled but before its result can be applied.
+            BTBlockChain *reopened = [walletClass(BTBlockChain.class) new];
+            [blocks syncSpvBlock];
+            dispatch_async(dispatch_get_main_queue(), ^{ [blocks setValue:reopened forKey:@"blockChain"]; });
+            [self waitForStoredWalletRead:blocks];
+            XCTAssertFalse(defaults.getDownloadSpvFinish);
+            XCTAssertTrue(recorder.doneSyncFromSPV);
+            XCTAssertEqual(self.failures, 2u);
+
+            [blocks syncSpvBlock];
+            [self waitForStoredWalletRead:blocks];
+            XCTAssertTrue(blocks.syncSpvFinish);
+            XCTAssertFalse(recorder.doneSyncFromSPV);
+            XCTAssertEqual(self.successes, 1u);
+            XCTAssertEqual(self.requests.count, 0u);
+            XCTAssertEqual(reopened.getBlockCount, 1);
+        }];
+    }];
+    [NSFileManager.defaultManager removeItemAtPath:self.walletDatabasePath error:nil];
+}
+
 - (void)testLegacyCheckpointKeepsTransactionSyncWhileAddressesLoad {
+    self.readingStoredWallet = YES;
     [self withHotPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
         [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
             XCTAssertTrue([[walletClass(BTBlockChain.class) new] addSPVBlock:self.sampleBoundary]);
@@ -2872,7 +3081,7 @@ static BOOL resumeHostPeers;
                 util.delegate = self;
                 [util setValue:[walletClass(BTBlockChain.class) new] forKey:@"blockChain"];
                 [util syncSpvBlock];
-                [self drainSPVQueue];
+                [self waitForStoredWalletRead:util];
                 XCTAssertTrue(util.syncSpvFinish);
                 XCTAssertTrue(recorder.doneSyncFromSPV);
                 XCTAssertEqual(self.requests.count, 0u);
@@ -2882,6 +3091,7 @@ static BOOL resumeHostPeers;
 }
 
 - (void)testLegacyCheckpointKeepsTransactionSyncWithPartiallySyncedAddresses {
+    self.readingStoredWallet = YES;
     [self withHotPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
         [self withWalletDatabase:^(FMDatabaseQueue *queue, UserDefaultsUtil *defaults) {
             BTBlock *tip = self.sampleBoundary;
@@ -2899,7 +3109,7 @@ static BOOL resumeHostPeers;
                 util.delegate = self;
                 [util setValue:[walletClass(BTBlockChain.class) new] forKey:@"blockChain"];
                 [util syncSpvBlock];
-                [self drainSPVQueue];
+                [self waitForStoredWalletRead:util];
                 XCTAssertTrue(util.syncSpvFinish);
                 XCTAssertEqual(recorder.doneSyncFromSPV, expectedDone);
                 XCTAssertEqual(self.requests.count, 0u);

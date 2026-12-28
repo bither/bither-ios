@@ -48,6 +48,8 @@ extern NSString *const BITHERI_DONE_SYNC_FROM_SPV;
 // A new set invalidates stale callbacks and tracks the checkpoints tried during this recovery.
 @property(atomic, strong) NSMutableSet<NSArray *> *spvRequest;
 @property(nonatomic, weak) BTBlock *tipWithoutCheckpointSource;
+// Keep a retry behind an interrupted first write, including its checkpoint record.
+@property(nonatomic, strong) dispatch_queue_t pendingSeedQueue;
 
 @end
 
@@ -115,16 +117,20 @@ static NSData *headerHash(id value) {
     [self syncSpvBlockAfterPeerReset:NO];
 }
 
-static BOOL walletHasOnlyPendingAddressesAndNoHistory(void) {
-    BTAddressManager *manager = [BTAddressManager instance];
-    if (!manager.isReady || manager.allSyncComplete) return NO;
-    for (BTAddress *address in manager.allAddresses) {
+static BOOL walletHasOnlyPendingAddresses(BTAddressManager *manager, BOOL pendingHD) {
+    if (!manager.isReady) return NO;
+    NSArray *addresses = manager.allAddresses;
+    for (BTAddress *address in addresses) {
         if (address.isSyncComplete) return NO;
     }
+    // allSyncComplete queries SQLite for HD accounts. Use the worker's result instead.
+    if (manager.hdAccountHot || manager.hdAccountMonitored) return addresses.count || pendingHD;
+    return !manager.allSyncComplete;
+}
 
+static BOOL walletHasNoHistory(BTHDAccount *hot, BTHDAccount *monitored) {
     // A backup can retain transactions or a synced HD path even while every account
     // needs a refresh. Only reset the flag if the database confirms both are absent.
-    BTHDAccount *hot = manager.hdAccountHot, *monitored = manager.hdAccountMonitored;
     __block BOOL empty = NO;
     [[[BTDatabaseManager instance] getTxDbQueue] inDatabase:^(FMDatabase *db) {
         empty = [db boolForQuery:@"select not exists (select 1 from txs)"];
@@ -154,7 +160,7 @@ static BOOL walletHasOnlyPendingAddressesAndNoHistory(void) {
     NSMutableSet *request = [NSMutableSet set];
     self.spvRequest = request;
     // Older wallets can have a tip without a checkpoint. Read SQLite once per request.
-    if ([[UserDefaultsUtil instance] getDownloadSpvFinish]) {
+    if ([[UserDefaultsUtil instance] getDownloadSpvFinish] || self.pendingSeedQueue) {
         [self loadStoredBlocksForRequest:request];
         return;
     }
@@ -166,7 +172,8 @@ static BOOL walletHasOnlyPendingAddressesAndNoHistory(void) {
     BTBlockChain *chain = self.blockChain;
     BTBlock *tip = chain.lastBlock;
     FMDatabaseQueue *queue = [[BTDatabaseManager instance] getTxDbQueue];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_queue_t pendingSave = self.pendingSeedQueue;
+    dispatch_async(pendingSave ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         if (request != self.spvRequest) return;
         BTBlockProvider *provider = [BTBlockProvider instance];
         BOOL reportsErrors = [provider respondsToSelector:@selector(getSPVBlockForHeight:readFailed:)];
@@ -192,7 +199,7 @@ static BOOL walletHasOnlyPendingAddressesAndNoHistory(void) {
 #if !BITCOIN_TESTNET
         BTBlock *localTip = tip ?: stored.lastBlock;
         BTBlock *boundary = nil;
-        if (!failed && localTip && !stored.spvCheckpoint) {
+        if (!pendingSave && !failed && localTip && !stored.spvCheckpoint) {
             boundary = reportsErrors ? [provider getSPVBlockForHeight:localTip.blockNo readFailed:&failed]
                                      : [provider getSPVBlockForHeight:localTip.blockNo];
         }
@@ -204,7 +211,10 @@ static BOOL walletHasOnlyPendingAddressesAndNoHistory(void) {
                 return;
             }
             if (![self isCurrentSPVRequest:request]) return;
-            if (!tip && (!stored || ![chain restoreMissingTipFromChain:stored])) {
+            BOOL hasTip = tip || (stored && [chain restoreMissingTipFromChain:stored]);
+            if (!hasTip || pendingSave) {
+                // As on relaunch, verify a committed seed before setting the download flag.
+                self.pendingSeedQueue = nil;
                 [self continueSPVRequest:request];
                 return;
             }
@@ -230,32 +240,72 @@ static BOOL walletHasOnlyPendingAddressesAndNoHistory(void) {
 
 - (void)continueSPVRequest:(NSMutableSet *)request {
     if (![self canContinueSPVRequest:request]) return;
-    BTBlock *tip = self.blockChain.lastBlock;
-    BTBlock *checkpoint = self.blockChain.spvCheckpoint;
-    BOOL atCheckpointHeight = checkpoint && tip.blockNo == checkpoint.blockNo;
+    BTBlockChain *chain = self.blockChain;
+    BTBlock *tip = chain.lastBlock;
+    BTBlock *checkpoint = chain.spvCheckpoint;
+#if BITCOIN_TESTNET
+    if (tip) {
+        [self downloadFromSource:SPVBlockSourceBither request:request];
+        return;
+    }
+#else
+    if (tip && (!checkpoint || tip.blockNo != checkpoint.blockNo)) {
+        [self restoreFromTip:tip checkpoint:checkpoint source:SPVBlockSourceMempool];
+        return;
+    }
+#endif
     // An older checkpoint lacks a restore marker. A pending import alone cannot
     // invalidate transaction sync for addresses already in the wallet.
-    BOOL interruptedSeed = atCheckpointHeight && [tip.blockHash isEqual:checkpoint.blockHash] &&
-            ![[UserDefaultsUtil instance] getDownloadSpvFinish] && self.blockChain.getBlockCount == 1 &&
-            !([self.blockChain respondsToSelector:@selector(restoredAtCheckpoint)] && self.blockChain.restoredAtCheckpoint);
-    if (!tip || interruptedSeed) {
-        // A missing block table can coexist with synced addresses and wallet history.
-        if ([NSUserDefaults.standardUserDefaults boolForKey:BITHERI_DONE_SYNC_FROM_SPV] &&
-            walletHasOnlyPendingAddressesAndNoHistory()) {
-            [NSUserDefaults.standardUserDefaults setBool:NO forKey:BITHERI_DONE_SYNC_FROM_SPV];
-        }
-        [[UserDefaultsUtil instance] setDownloadSpvFinish:NO];
+    BOOL interruptedSeed = [tip.blockHash isEqual:checkpoint.blockHash] &&
+            ![[UserDefaultsUtil instance] getDownloadSpvFinish] &&
+            !([chain respondsToSelector:@selector(restoredAtCheckpoint)] && chain.restoredAtCheckpoint);
+    BOOL checkHistory = (!tip || interruptedSeed) &&
+            [NSUserDefaults.standardUserDefaults boolForKey:BITHERI_DONE_SYNC_FROM_SPV];
+    BTAddressManager *wallet = checkHistory ? [BTAddressManager instance] : nil;
+    BOOL ready = wallet.isReady;
+    if (!tip && !ready) {
+        [self downloadInitialBlockForRequest:request];
+        return;
     }
+    BTHDAccount *hot = wallet.hdAccountHot, *monitored = wallet.hdAccountMonitored;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (request != self.spvRequest) return;
+        // The checkpoint was already committed. Verify it without trying to insert it again.
+        BOOL valid = YES, inspectWallet = ready;
+        if (tip) {
+            BTBlock *stored = [[BTBlockProvider instance] getMainChainBlock:checkpoint.blockHash];
+            valid = [BTBlockChain isValidSPVBlock:checkpoint] && stored.blockNo == checkpoint.blockNo &&
+                    [stored.toDataWithHash isEqual:checkpoint.toDataWithHash];
+            if (valid && inspectWallet) {
+                int count = chain.getBlockCount;
+                valid = count > 0; // A failed count cannot establish a single interrupted seed.
+                inspectWallet = count == 1;
+            }
+        }
+        BOOL noHistory = valid && inspectWallet && request == self.spvRequest && walletHasNoHistory(hot, monitored);
+        BOOL pendingHD = noHistory && ((hot && !hot.isSyncComplete) || (monitored && !monitored.isSyncComplete));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (![self canContinueSPVRequest:request]) return;
+            if (!valid || chain != self.blockChain || tip != chain.lastBlock || checkpoint != chain.spvCheckpoint) {
+                [self reportSPVInitialization:NO];
+                return;
+            }
+            if (noHistory && hot == wallet.hdAccountHot && monitored == wallet.hdAccountMonitored &&
+                walletHasOnlyPendingAddresses(wallet, pendingHD)) {
+                [NSUserDefaults.standardUserDefaults setBool:NO forKey:BITHERI_DONE_SYNC_FROM_SPV];
+            }
+            if (tip) [self finishSPVInitialization:YES];
+            else [self downloadInitialBlockForRequest:request];
+        });
+    });
+}
+
+- (void)downloadInitialBlockForRequest:(NSMutableSet *)request {
+    [[UserDefaultsUtil instance] setDownloadSpvFinish:NO];
 #if BITCOIN_TESTNET
     [self downloadFromSource:SPVBlockSourceBither request:request];
 #else
-    if (!tip) {
-        [self downloadFromSource:SPVBlockSourceMempool request:request];
-    } else if (atCheckpointHeight) {
-        [self finishDownloadingBlock:checkpoint];
-    } else {
-        [self restoreFromTip:tip checkpoint:checkpoint source:SPVBlockSourceMempool];
-    }
+    [self downloadFromSource:SPVBlockSourceMempool request:request];
 #endif
 }
 
@@ -324,8 +374,10 @@ static BOOL walletHasOnlyPendingAddressesAndNoHistory(void) {
 #endif
         if (!block && source < SPVBlockSourceBlockchain) {
             [self downloadFromSource:source + 1 request:request];
+        } else if (!block) {
+            [self finishSPVInitialization:NO];
         } else {
-            [self finishDownloadingBlock:block];
+            [self finishDownloadingBlock:block request:request];
         }
     }];
 }
@@ -437,8 +489,34 @@ static BOOL walletHasOnlyPendingAddressesAndNoHistory(void) {
     }];
 }
 
-- (void)finishDownloadingBlock:(BTBlock *)block {
-    [self finishSPVInitialization:[self.blockChain addSPVBlock:block]];
+- (void)finishDownloadingBlock:(BTBlock *)block request:(NSMutableSet *)request {
+    BTBlockChain *chain = self.blockChain;
+    // Keep the existing testnet tip and older pods without a restore API on their original path.
+    if (chain.lastBlock || ![chain respondsToSelector:@selector(restoreMissingTipFromChain:)]) {
+        [self finishSPVInitialization:[chain addSPVBlock:block]];
+        return;
+    }
+    self.pendingSeedQueue = dispatch_queue_create("net.bither.spv.initialBlock",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    dispatch_async(self.pendingSeedQueue, ^{
+        if (request != self.spvRequest) return;
+        // addSPVBlock: also changes the tip. Keep it private until the write has succeeded.
+        BTBlockChain *stored = [BTBlockChain new];
+        if (request != self.spvRequest) return;
+        // A stopped request may have committed a valid seed just before the API moved to a new boundary.
+        BOOL committed = stored.lastBlock.blockNo == stored.spvCheckpoint.blockNo &&
+                [stored.lastBlock.blockHash isEqual:stored.spvCheckpoint.blockHash];
+        BOOL saved = committed || [stored addSPVBlock:block];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (![self isCurrentSPVRequest:request]) return;
+            self.pendingSeedQueue = nil;
+            if (chain != self.blockChain || chain.lastBlock) {
+                [self reportSPVInitialization:NO];
+                return;
+            }
+            [self finishSPVInitialization:saved && [chain restoreMissingTipFromChain:stored]];
+        });
+    });
 }
 
 - (void)cancelSPVInitialization {
