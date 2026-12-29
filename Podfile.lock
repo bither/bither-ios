@@ -117,7 +117,7 @@ EXTERNAL SOURCES:
 
 CHECKOUT OPTIONS:
   Bitheri:
-    :commit: e1172e8594d487b44ff393743a3bf03aa67181fd
+    :commit: 26e0a5e81026847f43a0564b7d008e530b639748
     :git: https://github.com/bither/bitheri.git
   OpenSSL:
     :commit: b7ff9ed0245e2b5b1a212a1e86131487df4fc518
