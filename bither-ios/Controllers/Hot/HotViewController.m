@@ -87,6 +87,8 @@
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshSPVWarning:)
+                                              name:BTSPVRestoreFinishedNotification object:[BlockUtil instance]];
     
     isInit = YES;
     cnt = 4;
@@ -221,10 +223,16 @@
     }
 }
 
+- (void)refreshSPVWarning:(NSNotification *)notification {
+    [self showAlert:self.syncAlert];
+}
+
 - (void)showAlert:(NSString *)alert {
     self.syncAlert = alert;
     if (!self.isViewLoaded || !self.lblAlert) return;
     NSString *tAlert = self.reachability.currentReachabilityStatus == NotReachable ? NSLocalizedString(@"tip_network_error", nil) : alert;
+    BOOL showingSPVWarning = [BlockUtil instance].shouldShowSPVWarning;
+    if (showingSPVWarning) tAlert = NSLocalizedString(@"tip_spv_verification_pending", nil);
     BOOL isHiddenAlert = tAlert == NULL;
     if (!isHiddenAlert) {
         self.lblAlert.text = tAlert;
@@ -233,7 +241,7 @@
     }
     CGFloat pageY = isHiddenAlert ? TabBarHeight : TabBarHeight + _vAlert.frame.size.height;
     self.page.view.frame = CGRectMake(0, pageY, self.view.frame.size.width, self.view.frame.size.height - pageY);
-    [self.aivAlert setHidden:isHiddenAlert];
+    [self.aivAlert setHidden:isHiddenAlert || showingSPVWarning];
     [self.lblAlert setHidden:isHiddenAlert];
     [self.vAlert setHidden:isHiddenAlert];
 }

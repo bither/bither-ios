@@ -23,6 +23,7 @@
 
 #define BitherMarketUpdateNotification  @"BitherMarketUpdateNotification"
 #define BTAddressTxLoadingNotification @"BTAddressTxLoadingNotification"
+#define BTSPVRestoreFinishedNotification @"BTSPVRestoreFinishedNotification"
 #define DONATE_ADDRESS  @"1BitherUnNvB2NsfxMnbS35kS3DTPr7PW5"
 #define DONATE_AMOUNT (100000)
 
@@ -151,6 +152,7 @@ typedef enum {
 typedef enum {
 
     PasswordError = -1000,
+    SPVNotReadyError = -1001,
 
 } CustomErrorFailed;
 

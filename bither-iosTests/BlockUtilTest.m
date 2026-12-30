@@ -143,6 +143,7 @@ static Class walletClass(Class cls) {
 @property BOOL readStoredSyncFlag;
 @property BOOL syncSpvFinish;
 @property BOOL checkpointSourcesUnavailable;
+@property BOOL shouldShowSPVWarning;
 @property BOOL explicitlyStopped;
 @property BOOL isReady;
 @property BOOL allSyncComplete;
@@ -174,6 +175,10 @@ static Class walletClass(Class cls) {
 }
 - (void)verifyRestoredTip:(BTBlock *)tip checkpoint:(BTBlock *)checkpoint completion:(void (^)(BOOL))completion {
     self.verify = completion;
+}
+- (void)publishTransaction:(BTTx *)transaction completion:(ErrorHandler)completion {
+    [self.events addObject:@"publish"];
+    completion(nil);
 }
 - (void)clearPeers { [self.events addObject:@"clear"]; }
 - (void)refreshBloomFilterAndMempool { [self.events addObject:@"refresh"]; }
@@ -227,17 +232,26 @@ typedef NS_ENUM(NSUInteger, HistoryScenario) {
 @end
 
 @interface HotViewController (NetworkTests)
+- (UILabel *)lblAlert;
 - (void)showAlert:(NSString *)alert;
 - (void)reachabilityChange:(NSNotification *)note;
 @end
 
 // Exercise the banner without loading the wallet tabs or starting their network requests.
 @interface TestHotViewController : HotViewController
+- (UILabel *)installAlertLabel;
 @end
 
 @implementation TestHotViewController
 - (void)loadView { self.view = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 640)]; }
-- (void)viewDidLoad {}
+- (void)initApp {}
+- (UILabel *)installAlertLabel {
+    UILabel *label = [UILabel new];
+    [self.view addSubview:label];
+    [self setValue:label forKey:@"lblAlert"];
+    [self setValue:[walletClass(Reachability.class) reachabilityForInternetConnection] forKey:@"reachability"];
+    return label;
+}
 @end
 
 @interface BlockUtilTest : XCTestCase <DowloadSpvDelegate>
@@ -469,6 +483,37 @@ static BOOL resumeHostPeers;
             XCTFail(@"%@", message);
         }]);
         XCTAssertEqualObjects(recorder.events, (@[@"start"]));
+    }];
+}
+
+- (void)testUnverifiedWalletIgnoresLateSyncCompletionAndStopsStalePeers {
+    [self withHotPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        recorder.syncSpvFinish = NO;
+        [peers syncSpvFromBitcoinDone];
+        XCTAssertEqual(recorder.events.count, 0u);
+        [peers networkChanged:ReachableViaWiFi];
+        XCTAssertEqualObjects(recorder.events, @[@"stop"]);
+        XCTAssertFalse(recorder.running);
+    }];
+}
+
+- (void)testPublishRechecksSPVAfterSendConfirmation {
+    [self withSendPeers:^(PeerUtil *peers, PeerRestartRecorder *recorder) {
+        recorder.connected = recorder.running = YES;
+        recorder.blocksRemainingForSend = @0;
+        XCTAssertTrue([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *message) {
+            XCTFail(@"%@", message);
+        }]);
+        recorder.syncSpvFinish = NO;
+        BTTx *tx = [BTTx new];
+        __block NSError *failure = nil;
+        [SendUtil publishTransaction:tx completion:^(NSError *error) { failure = error; }];
+        XCTAssertEqual(failure.code, SPVNotReadyError);
+        XCTAssertEqual(recorder.events.count, 0u);
+
+        recorder.syncSpvFinish = YES;
+        [SendUtil publishTransaction:tx completion:^(NSError *error) { XCTAssertNil(error); }];
+        XCTAssertEqualObjects(recorder.events, @[@"publish"]);
     }];
 }
 
@@ -2377,7 +2422,26 @@ static BOOL resumeHostPeers;
 }
 
 - (void)testLegacyWalletOpensAfterAllSourcesFailWithoutEnablingSyncOrSend {
+    [self checkLegacyWalletOpensForViewingWithResponses:@[] rejectingProof:NO];
+}
+
+- (void)testLegacyWalletOpensForViewingWhenProofFailsAndOtherSourcesAreUnavailable {
+    [self checkLegacyWalletOpensForViewingWithResponses:@[@(self.sampleBoundary.blockNo + 5),
+            @[[self mempoolBlock:self.sampleBoundary]], NSNull.null, NSNull.null] rejectingProof:YES];
+}
+
+- (void)testLegacyWalletOpensForViewingWhenLastSourceProofFails {
+    NSDictionary *m = [self mempoolBlock:self.sampleBoundary];
+    NSDictionary *boundary = @{@"height": m[@"height"], @"hash": m[@"id"], @"ver": m[@"version"],
+            @"prev_block": m[@"previousblockhash"], @"mrkl_root": m[@"merkle_root"], @"time": m[@"timestamp"],
+            @"bits": m[@"bits"], @"nonce": m[@"nonce"]};
+    [self checkLegacyWalletOpensForViewingWithResponses:@[NSNull.null, NSNull.null,
+            @{@"height": @(self.sampleBoundary.blockNo + 5)}, @{@"blocks": @[boundary]}] rejectingProof:YES];
+}
+
+- (void)checkLegacyWalletOpensForViewingWithResponses:(NSArray *)responses rejectingProof:(BOOL)reject {
     [self withLegacyWalletMissingBoundary:^(BlockUtil *blocks, PeerUtil *peers, PeerRestartRecorder *recorder, UserDefaultsUtil *defaults) {
+        self.responses = responses;
         UIViewController *launch = [[UIStoryboard storyboardWithName:@"MainStoryboard" bundle:nil] instantiateInitialViewController];
         // Intercept the final animation so this test never replaces the host window.
         Method show = class_getInstanceMethod(launch.class, NSSelectorFromString(@"showHotIconWithCompletion:"));
@@ -2387,11 +2451,18 @@ static BOOL resumeHostPeers;
         @try {
             [launch loadViewIfNeeded];
             XCTAssertFalse(blocks.canOpenHotWallet);
+            if (reject) {
+                [self waitForRestoreProof:recorder];
+                XCTAssertEqual(openings, 0u);
+                if (recorder.verify) recorder.verify(NO);
+                recorder.verify = nil;
+            }
             [self waitForStoredWalletRead:blocks];
-            XCTAssertEqual(self.requests.count, 3u);
+            XCTAssertEqual(self.requests.count, reject ? 4u : 3u);
             XCTAssertEqual(openings, 1u);
             XCTAssertNil(blocks.delegate);
             XCTAssertTrue(blocks.canOpenHotWallet);
+            XCTAssertTrue(blocks.checkpointSourcesUnavailable);
             XCTAssertTrue(defaults.getDownloadSpvFinish);
             XCTAssertTrue(recorder.doneSyncFromSPV);
             XCTAssertFalse(blocks.syncSpvFinish);
@@ -2401,23 +2472,107 @@ static BOOL resumeHostPeers;
             method_setImplementation(show, original);
             imp_removeBlock(record);
         }
-        XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected", nil));
+        // The home screen is created after the first failed verification.
+        TestHotViewController *home = [TestHotViewController new];
+        UILabel *label = [home installAlertLabel];
+        [home viewWillAppear:NO];
+        NSString *warning = NSLocalizedString(@"tip_spv_verification_pending", nil);
+        XCTAssertNotEqualObjects(warning, @"tip_spv_verification_pending");
+        XCTAssertEqualObjects(label.text, warning);
+        XCTAssertFalse(label.hidden);
+        XCTAssertNil([blocks valueForKey:@"spvRequest"]);
+
+        // Previous peer state must not authorize spending or a destructive history reload.
+        recorder.connected = YES;
+        recorder.blocksRemainingForSend = @0;
+        XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"no_sync_complete", nil));
+        recorder.connected = NO;
+        recorder.blocksRemainingForSend = nil;
+        XCTAssertNil([peers stopPeerForTransactionReload]);
+        XCTAssertFalse(peers.explicitlyStopped);
         XCTAssertFalse(recorder.running);
         [self.requests removeAllObjects];
         self.responses = @[@(self.sampleBoundary.blockNo + 5), @[[self mempoolBlock:self.sampleBoundary]]];
-        [peers networkChanged:ReachableViaWiFi];
+        if (reject) {
+            [peers networkChanged:ReachableViaWiFi];
+        } else {
+            XCTAssertEqualObjects(self.blockedSendMessage, NSLocalizedString(@"tip_no_peers_connected", nil));
+        }
         [self waitForRestoreProof:recorder];
         XCTAssertFalse(blocks.syncSpvFinish);
         XCTAssertFalse(recorder.running);
+        XCTAssertNil([peers stopPeerForTransactionReload]);
+        [home showAlert:nil]; // A refresh while the retry is still pending must keep the warning.
+        XCTAssertEqualObjects(label.text, warning);
+        XCTAssertFalse(label.hidden);
         XCTestExpectation *started = [self keyValueObservingExpectationForObject:recorder keyPath:@"running" expectedValue:@YES];
         if (recorder.verify) recorder.verify(YES);
         [self waitForExpectations:@[started] timeout:3];
         XCTAssertTrue(blocks.syncSpvFinish);
+        XCTAssertFalse(blocks.checkpointSourcesUnavailable);
+        XCTAssertTrue(label.hidden); // No further reachability or sync progress event is required.
+        [home showAlert:@"syncing"];
+        XCTAssertEqualObjects(label.text, @"syncing");
+        recorder.connected = YES;
+        recorder.blocksRemainingForSend = @0;
+        XCTAssertTrue([SendUtil canSendFromAddress:self.sendingAddress blockedMessage:^(NSString *message) {
+            XCTFail(@"%@", message);
+        }]);
+        XCTAssertNotNil([peers stopPeerForTransactionReload]);
     }];
 }
 
-- (void)testRejectedProofCannotOpenLegacyWalletWhenOtherSourcesFail {
+- (void)testLegacyWalletWarningWhenHomeFirstAppearsDuringRetry {
     [self withLegacyWalletMissingBoundary:^(BlockUtil *blocks, PeerUtil *peers, PeerRestartRecorder *recorder, UserDefaultsUtil *defaults) {
+        blocks.delegate = self;
+        self.responses = @[@(self.sampleBoundary.blockNo + 5), @[[self mempoolBlock:self.sampleBoundary]]];
+        [blocks syncSpvBlock];
+        [self waitForRestoreProof:recorder];
+        if (recorder.verify) recorder.verify(NO);
+        recorder.verify = nil;
+        [self waitForStoredWalletRead:blocks];
+        XCTAssertTrue(blocks.checkpointSourcesUnavailable);
+        blocks.delegate = nil;
+
+        // Foreground resume can start another proof while the PIN still covers the launch screen.
+        [self.requests removeAllObjects];
+        [peers startPeer];
+        [self waitForRestoreProof:recorder];
+        XCTAssertFalse(blocks.checkpointSourcesUnavailable);
+        XCTAssertFalse(blocks.syncSpvFinish);
+        TestHotViewController *home = [TestHotViewController new];
+        UILabel *label = [home installAlertLabel];
+        [home viewWillAppear:NO];
+        XCTAssertEqualObjects(label.text, NSLocalizedString(@"tip_spv_verification_pending", nil));
+        XCTAssertFalse(label.hidden);
+        XCTAssertFalse(recorder.running);
+
+        XCTestExpectation *started = [self keyValueObservingExpectationForObject:recorder keyPath:@"running" expectedValue:@YES];
+        if (recorder.verify) recorder.verify(YES);
+        [self waitForExpectations:@[started] timeout:3];
+        XCTAssertTrue(blocks.syncSpvFinish);
+        XCTAssertTrue(home.lblAlert.hidden);
+        XCTAssertEqual(self.requests.count, 2u);
+    }];
+}
+
+- (void)testLegacyWalletWarningWhenVerificationFailsWithHomeAlreadyOpen {
+    [self withLegacyWalletMissingBoundary:^(BlockUtil *blocks, PeerUtil *peers, PeerRestartRecorder *recorder, UserDefaultsUtil *defaults) {
+        TestHotViewController *home = [TestHotViewController new];
+        UILabel *label = [home installAlertLabel];
+        [home showAlert:nil];
+        XCTAssertTrue(label.hidden);
+        [blocks syncSpvBlock];
+        [self waitForStoredWalletRead:blocks];
+        XCTAssertEqualObjects(home.lblAlert.text, NSLocalizedString(@"tip_spv_verification_pending", nil));
+        XCTAssertFalse(home.lblAlert.hidden);
+        XCTAssertFalse(recorder.running);
+    }];
+}
+
+- (void)testRejectedProofCannotOpenAnUnfinishedRestore {
+    [self withLegacyWalletMissingBoundary:^(BlockUtil *blocks, PeerUtil *peers, PeerRestartRecorder *recorder, UserDefaultsUtil *defaults) {
+        [defaults setDownloadSpvFinish:NO];
         blocks.delegate = self;
         self.responses = @[@(self.sampleBoundary.blockNo + 5), @[[self mempoolBlock:self.sampleBoundary]]];
         [blocks syncSpvBlock];
@@ -2427,9 +2582,24 @@ static BOOL resumeHostPeers;
         XCTAssertEqual(self.requests.count, 4u);
         XCTAssertEqual(self.failures, 1u);
         XCTAssertFalse(blocks.canOpenHotWallet);
+        XCTAssertFalse(blocks.shouldShowSPVWarning);
         XCTAssertFalse(blocks.syncSpvFinish);
-        XCTAssertTrue(defaults.getDownloadSpvFinish);
+        XCTAssertFalse(defaults.getDownloadSpvFinish);
         XCTAssertTrue(recorder.doneSyncFromSPV);
+        XCTAssertFalse(recorder.running);
+    }];
+}
+
+- (void)testFailedRestoreCannotOpenWalletWithInvalidLocalTip {
+    [self withLegacyWalletMissingBoundary:^(BlockUtil *blocks, PeerUtil *peers, PeerRestartRecorder *recorder, UserDefaultsUtil *defaults) {
+        BTBlockChain *chain = [blocks valueForKey:@"blockChain"];
+        chain.lastBlock.isMain = NO;
+        blocks.delegate = self;
+        [blocks syncSpvBlock];
+        [self waitForStoredWalletRead:blocks];
+        XCTAssertEqual(self.failures, 1u);
+        XCTAssertFalse(blocks.canOpenHotWallet);
+        XCTAssertFalse(blocks.syncSpvFinish);
         XCTAssertFalse(recorder.running);
     }];
 }

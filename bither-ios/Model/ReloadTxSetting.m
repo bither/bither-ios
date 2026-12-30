@@ -20,6 +20,7 @@
 #import "ReloadTxSetting.h"
 #import "DialogProgress.h"
 #import "PeerUtil.h"
+#import "BlockUtil.h"
 #import "BTPeerManager.h"
 #import "BTAddressManager.h"
 #import "BTTxProvider.h"
@@ -165,7 +166,7 @@ static Setting *reloadTxsSetting;
                     [self showMessageWithController:controller msg:@"tip_network_error"];
                     return;
                 }
-                if ([TransactionsUtil getIsReloading]) {
+                if (![BlockUtil instance].syncSpvFinish || [TransactionsUtil getIsReloading]) {
                     [self showMessageWithController:controller msg:@"no_sync_complete"];
                     return;
                 }

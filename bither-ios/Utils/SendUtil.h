@@ -18,6 +18,8 @@ NS_ASSUME_NONNULL_BEGIN
 // A blocked tap reports its current status once. Sending requires another tap.
 + (BOOL)canSendFromAddress:(BTAddress *)address blockedMessage:(StringBlock)showMessage;
 
++ (void)publishTransaction:(BTTx *)transaction completion:(ErrorHandler)completion;
+
 + (void)sendWithMinerFeeMode:(MinerFeeMode)minerFeeMode minerFeeBase:(uint64_t)minerFeeBase sendBlock:(UInt64ResponseBlock)sendBlock cancelBlock:(VoidBlock)cancelBlock;
 
 @end

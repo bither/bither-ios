@@ -826,6 +826,7 @@
 "tip_sync_address_tx" = "%@\n正在同步該地址交易數據\n數據來自Blockchair.com";
 "tip_no_peers_connected_scan" = "正在搜索可連接的節點";
 "tip_sync_block_height" = "本地塊高度落後於區塊最新高度 %@ 個塊，正在同步";
+"tip_spv_verification_pending" = "區塊資料驗證尚未完成。目前僅顯示本機資料，暫時無法同步或傳送交易。";
 "tip_network_error" = "網絡已斷開，請檢查網絡設置";
 "tip_no_peers_connected" = "暫無可連接的節點";
 

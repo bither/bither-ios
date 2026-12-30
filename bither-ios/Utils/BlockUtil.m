@@ -361,16 +361,6 @@ static BOOL walletHasNoHistory(BTHDAccount *hot, BTHDAccount *monitored) {
             }
             block = nil;
         }
-        // Only an initialized wallet with a readable tip may open if no source
-        // supplied a candidate. A rejected peer proof is a different failure.
-        if (!block && source == SPVBlockSourceBlockchain && !request.count &&
-            [BTSettings instance].getAppMode == HOT && tip.blockNo > 0 && tip.blockNo < BLOCK_UNKNOWN_HEIGHT &&
-            tip.isMain && !self.blockChain.spvCheckpoint && [[UserDefaultsUtil instance] getDownloadSpvFinish] &&
-            tip.blockPrev.length == 32 && tip.blockRoot.length == 32 &&
-            [tip.toDataWithHash.SHA256_2 isEqual:tip.blockHash] && tip.valid) {
-            self.tipWithoutCheckpointSource = tip;
-            [[PeerUtil instance] waitForSPVRestoreNetwork];
-        }
 #endif
         if (!block && source < SPVBlockSourceBlockchain) {
             [self downloadFromSource:source + 1 request:request];
@@ -525,21 +515,34 @@ static BOOL walletHasNoHistory(BTHDAccount *hot, BTHDAccount *monitored) {
 }
 
 - (void)finishSPVInitialization:(BOOL)saved {
-    // A failed checkpoint lookup must not revoke access to a previously initialized wallet.
-    // syncSpvFinish still requires a verified checkpoint before peers can start.
-    if (saved || !self.blockChain.lastBlock || self.blockChain.spvCheckpoint) {
+    BTBlock *tip = self.blockChain.lastBlock;
+    if (saved || !tip || self.blockChain.spvCheckpoint) {
         [[UserDefaultsUtil instance] setDownloadSpvFinish:saved];
     }
+#if !BITCOIN_TESTNET
+    // Exhausted sources and rejected proofs both allow local viewing only.
+    // Keep the old initialization flag, but never accept an unverified checkpoint.
+    else if ([BTSettings instance].getAppMode == HOT && [[UserDefaultsUtil instance] getDownloadSpvFinish] &&
+             tip.isMain && tip.blockNo > 0 && tip.blockNo < BLOCK_UNKNOWN_HEIGHT &&
+             tip.blockPrev.length == 32 && tip.blockRoot.length == 32 &&
+             [tip.toDataWithHash.SHA256_2 isEqual:tip.blockHash] && tip.valid) {
+        self.tipWithoutCheckpointSource = tip;
+        [[PeerUtil instance] waitForSPVRestoreNetwork];
+    }
+#endif
     [self reportSPVInitialization:saved];
 }
 
 - (void)reportSPVInitialization:(BOOL)saved {
     self.spvRequest = nil;
+    if (saved) _shouldShowSPVWarning = NO;
+    else if (self.checkpointSourcesUnavailable) _shouldShowSPVWarning = YES;
     if (saved && [self.delegate respondsToSelector:@selector(success)]) {
         [self.delegate success];
     } else if (!saved && [self.delegate respondsToSelector:@selector(error)]) {
         [self.delegate error];
     } else if ([BTSettings instance].getAppMode == HOT) {
+        [NSNotificationCenter.defaultCenter postNotificationName:BTSPVRestoreFinishedNotification object:self];
         [[PeerUtil instance] spvInitializationFinished:saved];
     }
 }

@@ -286,7 +286,7 @@
     }
     [dp changeToMessage:NSLocalizedString(@"Please wait…", nil)];
     [dp showInWindow:self.view.window completion:^{
-        [[BTPeerManager instance] publishTransaction:tx completion:^(NSError *error) {
+        [SendUtil publishTransaction:tx completion:^(NSError *error) {
             if (!error) {
                 [[PushTxThirdParty instance] pushTx:tx];
                 dispatch_async(dispatch_get_main_queue(), ^{

@@ -115,7 +115,7 @@ static PeerUtil *peerUtil;
 
 - (void)syncSpvFromBitcoinDone {
     @synchronized (self) {
-        if (self.explicitlyStopped || [BTSettings instance].getAppMode == COLD) {
+        if (self.explicitlyStopped || [BTSettings instance].getAppMode == COLD || ![BlockUtil instance].syncSpvFinish) {
             [self finishSendCheck];
             return;
         }
@@ -235,8 +235,9 @@ static PeerUtil *peerUtil;
     }
     // Import and transaction reload stop the manager explicitly. Only resume network pauses.
     if (resumeOnly && !peerManager.running && !self.waitingForNetwork) return;
+    BOOL ready = [BlockUtil instance].syncSpvFinish;
     // A network change can arrive after the send callback, while discovery is still running.
-    if (allowed && (peerManager.connected || peerManager.running)) {
+    if (allowed && ready && (peerManager.connected || peerManager.running)) {
         self.waitingForNetwork = NO;
         // start on a running manager retries discovery without tearing down handshakes.
         if (!peerManager.connected) [peerManager start];
@@ -245,13 +246,12 @@ static PeerUtil *peerUtil;
     }
     // Initial headers precede wallet sync, but use the same network policy.
     BOOL initialSync = !peerManager.doneSyncFromSPV;
-    BOOL ready = [[BlockUtil instance] syncSpvFinish];
     // Repeated offline notifications and send attempts must retain a paused restore.
     BOOL wasWaiting = self.waitingForNetwork;
     self.waitingForNetwork = (ready || wasWaiting) && !allowed;
     if (!ready || !allowed) {
         // An allowed send retry can share a proof already running before manager startup.
-        if (!allowed) [peerManager stop];
+        if (!allowed || peerManager.running || peerManager.connected) [peerManager stop];
         if (allowed && (wasWaiting || self.pendingSendCheck)) {
             [[BlockUtil instance] syncSpvBlock];
             return;
@@ -292,7 +292,7 @@ static PeerUtil *peerUtil;
 - (VoidBlock)stopPeerForTransactionReload {
     NSObject *reload = [NSObject new];
     @synchronized (self) {
-        if (self.transactionReload) return nil;
+        if (self.transactionReload || ![BlockUtil instance].syncSpvFinish) return nil;
         self.transactionReload = reload;
         [self stopPeer];
     }

@@ -48,6 +48,8 @@
 // Viewing an initialized wallet does not imply that peers can start.
 - (BOOL)canOpenHotWallet;
 - (BOOL)checkpointSourcesUnavailable;
+// Display only. Keep the warning across retries until the checkpoint is verified.
+@property(nonatomic, readonly) BOOL shouldShowSPVWarning;
 
 
 @end
