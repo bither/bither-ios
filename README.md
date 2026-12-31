@@ -1,26 +1,22 @@
-bither-ios
-==========
+比太钱包停止运营公告 / Bither Wallet Discontinuation Notice
 
-Bither is a simple and secure Bitcoin wallet! You can find Bither on [App Store](https://itunes.apple.com/app/bither/id899478936).
 
-There is also an [android version](https://github.com/bither/bither-android).
+1. 自 2027 年 1 月 1 日起，比太钱包将停止运营和安全维护。
 
-## Features
+2. 由于比太钱包是去中心化的 SPV 轻钱包，用户当前安装在手机上的钱包是仍然可以使用的，用户应自行评估是否要继续使用，自己对自己负责。
 
-* HOT and COLD wallet modes to ensure private key safety
-* Communication between hot and cold wallet via QR Codes
-* SPV bitcoin p2p client
-* Both android and iOS are supported
-* Nice designed UI
+3. 比太钱包的源代码将继续保持开源。停止运营后，如有必要，我们仍可能向比太钱包的开源仓库提交代码，但不会再发布新版本，所有已发布的版本也将从官方下载渠道下架。
 
-## Donation
 
-Donate : 1BitherUnNvB2NsfxMnbS35kS3DTPr7PW5
+比太钱包团队
 
-## Website
+---
 
-[Bither.net](http://bither.net)
+1. On January 1, 2027, Bither Wallet will cease operations and security maintenance will end.
 
-## Support Email
+2. Because Bither Wallet is a decentralized SPV wallet, you can continue using the version already installed on your phone. Please assess the risks and decide for yourself whether to continue using it. You are responsible for that decision.
 
-support@bither.net
+3. Bither Wallet will remain open source. After operations cease, we may still contribute code to the Bither Wallet repository when necessary, but we will no longer release new versions. All previously released versions will be removed from official download channels.
+
+
+The Bither Wallet Team
